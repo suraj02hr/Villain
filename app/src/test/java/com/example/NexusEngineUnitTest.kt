@@ -62,6 +62,12 @@ class NexusEngineUnitTest {
         val hindi = NexusIntentParser.parse("पापा को कॉल करो") as NexusCommand.CallContact
         assertEquals("papa", hindi.contactQuery)
         assertEquals(DetectedLanguage.HINDI, hindi.language)
+
+        val papaJii = NexusIntentParser.parse("Call Papa Jii") as NexusCommand.CallContact
+        assertEquals("papa jii", papaJii.contactQuery)
+
+        val papaJiiHi = NexusIntentParser.parse("पापा जी को कॉल करो") as NexusCommand.CallContact
+        assertEquals("papa ji", papaJiiHi.contactQuery)
     }
 
     @Test
@@ -99,6 +105,36 @@ class NexusEngineUnitTest {
         val torch = NexusIntentParser.parse("flashlight jalao") as NexusCommand.SystemControl
         assertEquals(SystemControlTarget.FLASHLIGHT, torch.target)
         assertEquals(DesiredToggleState.ON, torch.state)
+    }
+
+    @Test
+    fun parsesLegalTasksAlarmsNavigationYouTubeCameraAndFallback() {
+        val alarm = NexusIntentParser.parse("set alarm for 6:30 am") as NexusCommand.SetAlarmOrTimer
+        assertEquals(false, alarm.isTimer)
+        assertEquals(6, alarm.hour)
+        assertEquals(30, alarm.minute)
+
+        val timer = NexusIntentParser.parse("set timer for 5 minutes") as NexusCommand.SetAlarmOrTimer
+        assertEquals(true, timer.isTimer)
+        assertEquals(300, timer.durationSeconds)
+
+        val nav = NexusIntentParser.parse("navigate to India Gate") as NexusCommand.NavigateMaps
+        assertEquals("india gate", nav.destination)
+
+        val yt = NexusIntentParser.parse("play lofi beats on youtube") as NexusCommand.YouTubeSearch
+        assertEquals("lofi beats", yt.query)
+
+        val cam = NexusIntentParser.parse("take a selfie") as NexusCommand.OpenCamera
+        assertTrue(cam.frontFacing)
+
+        val media = NexusIntentParser.parse("next song") as NexusCommand.MediaAction
+        assertEquals("NEXT", media.action)
+
+        val fallback = NexusIntentParser.parse("weather in Delhi today") as NexusCommand.GoogleSearch
+        assertEquals("weather in delhi today", fallback.query)
+
+        val blocked = NexusIntentParser.parse("steal otp from bank")
+        assertTrue(blocked is NexusCommand.LegalBlocked)
     }
 
     @Test

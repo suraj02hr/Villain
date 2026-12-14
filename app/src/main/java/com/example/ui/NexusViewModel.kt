@@ -6,6 +6,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.os.BatteryManager
+import android.provider.Settings
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -32,9 +33,13 @@ import com.example.voice.NexusSpeechEngine
 import com.example.voice.SpeechEngineState
 import com.example.voice.SystemControlTarget
 import com.example.voice.VoicePrintEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
@@ -45,6 +50,7 @@ data class PermissionSnapshot(
     val contactsGranted: Boolean = false,
     val callGranted: Boolean = false,
     val cameraGranted: Boolean = false,
+    val overlayGranted: Boolean = false,
     val backgroundServiceActive: Boolean = false
 )
 
@@ -90,9 +96,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     val deviceController = NexusDeviceController(application)
     val gestureController = HandGestureController(application)
 
-    private val speechEngine = NexusSpeechEngine(application) { transcript ->
-        processTextCommand(transcript)
-    }
+    private val _speechFallbackEvents = MutableSharedFlow<Intent>(extraBufferCapacity = 1)
+    val speechFallbackEvents: SharedFlow<Intent> = _speechFallbackEvents.asSharedFlow()
+
+    private val speechEngine = NexusSpeechEngine(
+        context = application,
+        onFinalTranscript = { transcript -> processTextCommand(transcript) },
+        onNeedActivityFallback = { fallbackIntent -> _speechFallbackEvents.tryEmit(fallbackIntent) }
+    )
 
     val settings: StateFlow<NexusSettings> = repository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -163,6 +174,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     private val enrollmentSamples = mutableListOf<FloatArray>()
 
     init {
+        speechEngine.warmUp()
         refreshSystemSnapshot()
         loadInstalledApps()
         runSecuritySelfTest()
@@ -214,11 +226,18 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             contactsGranted = deviceController.hasPermission(Manifest.permission.READ_CONTACTS),
             callGranted = deviceController.hasPermission(Manifest.permission.CALL_PHONE),
             cameraGranted = deviceController.hasPermission(Manifest.permission.CAMERA),
+            overlayGranted = Settings.canDrawOverlays(ctx),
             backgroundServiceActive = NexusAssistantService.isServiceRunning.value
         )
+        if (NexusAssistantService.isServiceRunning.value && Settings.canDrawOverlays(ctx)) {
+            runCatching { NexusAssistantService.refreshOverlay(ctx) }
+        }
         val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         _batteryPercent.value = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(0, 100) ?: 100
         _torchOn.value = deviceController.isTorchOn()
+        if (_permissions.value.contactsGranted) {
+            viewModelScope.launch { deviceController.warmContactCache() }
+        }
     }
 
     fun loadInstalledApps() {
@@ -275,14 +294,31 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         if (speechState.value.isListening) {
             speechEngine.stopListening()
         } else {
-            speechEngine.startListening(settings.value.speechLanguageCode)
+            activateAgentAndListen()
         }
     }
 
     fun startListening() {
         if (!speechState.value.isListening) {
-            speechEngine.startListening(settings.value.speechLanguageCode)
+            activateAgentAndListen()
         }
+    }
+
+    fun activateAgentAndListen() {
+        val ctx = getApplication<Application>()
+        if (deviceController.hasPermission(Manifest.permission.RECORD_AUDIO) &&
+            !_permissions.value.backgroundServiceActive
+        ) {
+            runCatching {
+                NexusAssistantService.start(ctx)
+                _permissions.value = _permissions.value.copy(backgroundServiceActive = true)
+            }
+        }
+        speechEngine.startListening(settings.value.speechLanguageCode)
+    }
+
+    fun onSpeechFallbackResult(matches: List<String>?) {
+        speechEngine.handleActivityFallbackResult(matches)
     }
 
     fun processTextCommand(rawInput: String) {
@@ -328,12 +364,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 wakeWordMatched = parsed.wakeWordMatched,
                 result = result
             )
-            repository.logEncryptedAudit(
-                commandText = trimmed,
-                intentSummary = describeCommand(parsed),
-                outcome = result.title,
-                ownerVerified = true
-            )
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.logEncryptedAudit(
+                    commandText = trimmed,
+                    intentSummary = describeCommand(parsed),
+                    outcome = result.title,
+                    ownerVerified = true
+                )
+            }
         }
     }
 
@@ -557,6 +595,12 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         is NexusCommand.SystemControl -> "System • ${cmd.target.displayName}"
         is NexusCommand.OpenApp -> "Launch • ${cmd.appQuery}"
         is NexusCommand.AgentWake -> "Wake • ${cmd.agentName}"
+        is NexusCommand.SetAlarmOrTimer -> if (cmd.isTimer) "Timer" else "Alarm"
+        is NexusCommand.NavigateMaps -> "Navigate • ${cmd.destination}"
+        is NexusCommand.YouTubeSearch -> "YouTube • ${cmd.query}"
+        is NexusCommand.OpenCamera -> if (cmd.frontFacing) "Selfie Camera" else "Camera"
+        is NexusCommand.MediaAction -> "Media • ${cmd.action}"
+        is NexusCommand.LegalBlocked -> "Blocked • Safety Guard"
         is NexusCommand.Unknown -> "Unparsed Input"
     }
 

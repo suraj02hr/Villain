@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,10 +10,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.gesture.DetectedGesture
@@ -28,19 +32,19 @@ import kotlinx.coroutines.launch
 
 /**
  * Battery-safe background core service.
- * Holds ZERO CPU WakeLocks, uses hardware proximity wave trigger only while screen is interactive,
- * and exposes an instant notification trigger to launch Nexus voice core from any screen.
+ * Holds ZERO CPU WakeLocks, renders the draggable Floating Home Mic logo when overlay
+ * permission is granted, and wakes Nexus voice listening instantly on tap or wave.
  */
 class NexusAssistantService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var gestureController: HandGestureController
+    private var floatingMicOverlay: FloatingMicOverlay? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    // Battery Guard: immediately unregister sensors when display sleeps
                     gestureController.updateRegistration(enableProximity = false, enableWristFlick = false)
                 }
                 Intent.ACTION_SCREEN_ON -> {
@@ -56,6 +60,10 @@ class NexusAssistantService : Service() {
         gestureController = HandGestureController(this)
         gestureController.updateRegistration(enableProximity = true, enableWristFlick = false)
 
+        floatingMicOverlay = FloatingMicOverlay(this) {
+            launchVoiceListenFromBackground()
+        }
+
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -70,11 +78,7 @@ class NexusAssistantService : Service() {
         serviceScope.launch {
             gestureController.gestures.collect { gesture ->
                 if (gesture == DetectedGesture.PROXIMITY_WAVE) {
-                    val launchIntent = Intent(this@NexusAssistantService, MainActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        putExtra(EXTRA_AUTO_LISTEN, true)
-                    }
-                    runCatching { startActivity(launchIntent) }
+                    launchVoiceListenFromBackground()
                 }
             }
         }
@@ -83,25 +87,52 @@ class NexusAssistantService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            floatingMicOverlay?.hide()
             stopSelf()
             return START_NOT_STICKY
         }
 
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMic) {
+            runCatching {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            }.onFailure {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+
+        if (Settings.canDrawOverlays(this)) {
+            floatingMicOverlay?.show()
+        } else {
+            floatingMicOverlay?.hide()
+        }
+
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep foreground service and floating mic bubble alive after the app window is closed
+        if (Settings.canDrawOverlays(this)) {
+            floatingMicOverlay?.show()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         _isServiceRunning.value = false
+        floatingMicOverlay?.hide()
+        floatingMicOverlay = null
         runCatching { unregisterReceiver(screenReceiver) }
         gestureController.release()
         serviceScope.cancel()
@@ -109,6 +140,16 @@ class NexusAssistantService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun launchVoiceListenFromBackground() {
+        val launchIntent = Intent(this@NexusAssistantService, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            putExtra(EXTRA_AUTO_LISTEN, true)
+        }
+        runCatching { startActivity(launchIntent) }
+    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -163,6 +204,7 @@ class NexusAssistantService : Service() {
         const val CHANNEL_ID = "nexus_core_channel"
         const val NOTIFICATION_ID = 4096
         const val ACTION_STOP = "com.example.nexus.ACTION_STOP_CORE"
+        const val ACTION_REFRESH_OVERLAY = "com.example.nexus.ACTION_REFRESH_OVERLAY"
         const val EXTRA_AUTO_LISTEN = "extra_auto_listen"
 
         private val _isServiceRunning = MutableStateFlow(false)
@@ -170,6 +212,17 @@ class NexusAssistantService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, NexusAssistantService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun refreshOverlay(context: Context) {
+            val intent = Intent(context, NexusAssistantService::class.java).apply {
+                action = ACTION_REFRESH_OVERLAY
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

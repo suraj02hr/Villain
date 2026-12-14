@@ -93,6 +93,58 @@ sealed interface NexusCommand {
         val agentName: String
     ) : NexusCommand
 
+    data class SetAlarmOrTimer(
+        override val rawText: String,
+        override val strippedText: String,
+        override val language: DetectedLanguage,
+        override val wakeWordMatched: Boolean,
+        val isTimer: Boolean,
+        val hour: Int?,
+        val minute: Int?,
+        val durationSeconds: Int?,
+        val label: String
+    ) : NexusCommand
+
+    data class NavigateMaps(
+        override val rawText: String,
+        override val strippedText: String,
+        override val language: DetectedLanguage,
+        override val wakeWordMatched: Boolean,
+        val destination: String
+    ) : NexusCommand
+
+    data class YouTubeSearch(
+        override val rawText: String,
+        override val strippedText: String,
+        override val language: DetectedLanguage,
+        override val wakeWordMatched: Boolean,
+        val query: String
+    ) : NexusCommand
+
+    data class OpenCamera(
+        override val rawText: String,
+        override val strippedText: String,
+        override val language: DetectedLanguage,
+        override val wakeWordMatched: Boolean,
+        val frontFacing: Boolean
+    ) : NexusCommand
+
+    data class MediaAction(
+        override val rawText: String,
+        override val strippedText: String,
+        override val language: DetectedLanguage,
+        override val wakeWordMatched: Boolean,
+        val action: String
+    ) : NexusCommand
+
+    data class LegalBlocked(
+        override val rawText: String,
+        override val strippedText: String,
+        override val language: DetectedLanguage,
+        override val wakeWordMatched: Boolean,
+        val reason: String
+    ) : NexusCommand
+
     data class Unknown(
         override val rawText: String,
         override val strippedText: String,
@@ -152,6 +204,7 @@ object NexusIntentParser {
         "पर" to "pe",
         "और" to "aur",
         "पापा" to "papa",
+        "जी" to "ji",
         "मम्मी" to "mummy",
         "माँ" to "maa",
         "आवाज" to "volume",
@@ -179,23 +232,46 @@ object NexusIntentParser {
             }
         }
 
+        // 0. Legal & Safety Guard (blocks clearly illegal/harmful commands)
+        checkLegalSafety(trimmed, stripped, language, wakeMatched)?.let { return it }
+
         // 1. Google Search commands
         parseGoogleSearch(trimmed, stripped, language, wakeMatched)?.let { return it }
 
-        // 2. WhatsApp / Text Messaging commands
+        // 2. YouTube search / play commands
+        parseYouTubeSearch(trimmed, stripped, language, wakeMatched)?.let { return it }
+
+        // 3. WhatsApp / Text Messaging commands
         parseMessaging(trimmed, stripped, language, wakeMatched)?.let { return it }
 
-        // 3. Snapchat Selfie & Aesthetic Filter commands
+        // 4. Snapchat Selfie & Aesthetic Filter commands
         parseSnapchatSelfie(trimmed, stripped, language, wakeMatched)?.let { return it }
 
-        // 4. System Settings & Hardware Toggles
+        // 5. Alarm / Timer commands
+        parseAlarmOrTimer(trimmed, stripped, language, wakeMatched)?.let { return it }
+
+        // 6. Maps / Navigation commands
+        parseNavigation(trimmed, stripped, language, wakeMatched)?.let { return it }
+
+        // 7. Camera / Selfie commands
+        parseCamera(trimmed, stripped, language, wakeMatched)?.let { return it }
+
+        // 8. Media playback controls
+        parseMediaControl(trimmed, stripped, language, wakeMatched)?.let { return it }
+
+        // 9. System Settings & Hardware Toggles
         parseSystemControl(trimmed, stripped, language, wakeMatched)?.let { return it }
 
-        // 5. Phone Call commands
+        // 10. Phone Call commands
         parseCall(trimmed, stripped, language, wakeMatched)?.let { return it }
 
-        // 6. Open App commands (Instagram, YouTube, Snapchat, WhatsApp, Telegram, Facebook, etc.)
+        // 11. Open App commands (Instagram, YouTube, Snapchat, WhatsApp, Telegram, Facebook, etc.)
         parseOpenApp(trimmed, stripped, language, wakeMatched)?.let { return it }
+
+        // 12. Any other legal natural query/task -> search Google cleanly instead of failing
+        if (stripped.length >= 2) {
+            return NexusCommand.GoogleSearch(trimmed, stripped, language, wakeMatched, stripped)
+        }
 
         return NexusCommand.Unknown(trimmed, stripped, language, wakeMatched)
     }
@@ -493,5 +569,156 @@ object NexusIntentParser {
             .replace(Regex("\\b(the|app|application|mera|meri)\\b"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+    }
+
+    private fun checkLegalSafety(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.LegalBlocked? {
+        val blockedRegex = Regex(
+            "\\b(hack|phish|malware|ransomware|keylogger|steal\\s+otp|steal\\s+password|" +
+                "crack\\s+password|ddos|carding|fraud\\s+bank|bomb\\s+making|illegal\\s+weapon)\\b"
+        )
+        return if (blockedRegex.containsMatchIn(stripped)) {
+            NexusCommand.LegalBlocked(
+                rawText = raw,
+                strippedText = stripped,
+                language = lang,
+                wakeWordMatched = wakeMatched,
+                reason = "Nexus only executes legal and safe user tasks."
+            )
+        } else null
+    }
+
+    private fun parseYouTubeSearch(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.YouTubeSearch? {
+        if (!stripped.contains("youtube")) return null
+        if (stripped == "open youtube" || stripped == "youtube kholo" || stripped == "youtube") return null
+
+        val patterns = listOf(
+            Regex("^(?:search|play|watch|find)\\s+(.+?)\\s+(?:on|in)\\s+youtube$"),
+            Regex("^youtube\\s+(?:pe|par|me|mein)?\\s*(.+?)\\s+(?:chalao|search|lagao|batao|play)(?:\\s+karo)?$"),
+            Regex("^(?:open\\s+)?youtube\\s+(?:and\\s+)?(?:search|play|watch)\\s+(?:for\\s+)?(.+)$")
+        )
+        for (regex in patterns) {
+            regex.find(stripped)?.let { match ->
+                val q = match.groupValues[1].trim()
+                if (q.isNotBlank()) {
+                    return NexusCommand.YouTubeSearch(raw, stripped, lang, wakeMatched, q)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseAlarmOrTimer(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.SetAlarmOrTimer? {
+        if (stripped.contains("timer")) {
+            val minMatch = Regex("(\\d+)\\s*(?:min|minute|minutes)").find(stripped)
+            val secMatch = Regex("(\\d+)\\s*(?:sec|second|seconds)").find(stripped)
+            val hrsMatch = Regex("(\\d+)\\s*(?:hr|hour|hours)").find(stripped)
+            val totalSeconds = ((hrsMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0) * 3600) +
+                ((minMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0) * 60) +
+                (secMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0)
+            if (totalSeconds > 0) {
+                return NexusCommand.SetAlarmOrTimer(
+                    rawText = raw,
+                    strippedText = stripped,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    isTimer = true,
+                    hour = null,
+                    minute = null,
+                    durationSeconds = totalSeconds,
+                    label = "Nexus Timer"
+                )
+            }
+        }
+
+        if (stripped.contains("alarm")) {
+            val timeMatch = Regex("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|baje)?").find(stripped)
+            if (timeMatch != null) {
+                var hour = timeMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 7
+                val minute = timeMatch.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
+                val meridiem = timeMatch.groupValues[3]
+                if (meridiem == "pm" && hour in 1..11) hour += 12
+                if (meridiem == "am" && hour == 12) hour = 0
+                return NexusCommand.SetAlarmOrTimer(
+                    rawText = raw,
+                    strippedText = stripped,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    isTimer = false,
+                    hour = hour,
+                    minute = minute,
+                    durationSeconds = null,
+                    label = "Nexus Alarm"
+                )
+            }
+        }
+        return null
+    }
+
+    private fun parseNavigation(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.NavigateMaps? {
+        val patterns = listOf(
+            Regex("^(?:navigate|directions|route|take me)\\s+(?:to\\s+)?(.+)$"),
+            Regex("^(?:maps|google maps)\\s+(?:pe|par|on)?\\s*(.+?)\\s*(?:dikhao|search|navigate)?$")
+        )
+        for (regex in patterns) {
+            regex.find(stripped)?.let { match ->
+                val dest = match.groupValues[1].trim()
+                if (dest.isNotBlank() && dest != "open") {
+                    return NexusCommand.NavigateMaps(raw, stripped, lang, wakeMatched, dest)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseCamera(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.OpenCamera? {
+        val wantsSelfie = stripped == "take a selfie" || stripped == "take selfie" || stripped == "selfie lo"
+        val wantsPhoto = stripped == "take a photo" || stripped == "take a picture" ||
+            stripped == "photo khicho" || stripped == "open camera" || stripped == "camera kholo"
+        if (wantsSelfie || wantsPhoto) {
+            return NexusCommand.OpenCamera(raw, stripped, lang, wakeMatched, frontFacing = wantsSelfie)
+        }
+        return null
+    }
+
+    private fun parseMediaControl(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.MediaAction? {
+        return when {
+            stripped in setOf("play music", "pause music", "resume music", "stop music", "gaana chalao", "gaana band karo") ->
+                NexusCommand.MediaAction(raw, stripped, lang, wakeMatched, "PLAY_PAUSE")
+            stripped in setOf("next song", "next track", "skip song", "agla gaana") ->
+                NexusCommand.MediaAction(raw, stripped, lang, wakeMatched, "NEXT")
+            stripped in setOf("previous song", "previous track", "pichla gaana") ->
+                NexusCommand.MediaAction(raw, stripped, lang, wakeMatched, "PREVIOUS")
+            else -> null
+        }
     }
 }

@@ -130,13 +130,38 @@ fun VoiceTriggerOrb(
 
             // Outer rotating kinetic arc
             val outerR = baseR + 20.dp.toPx() + (smoothRms * 8.dp.toPx())
+            // Precision bezel tick marks around outer orbit
+            val tickCount = 24
+            for (i in 0 until tickCount) {
+                val angleDeg = i * (360f / tickCount) + (orbitAngle * 0.25f)
+                val rad = Math.toRadians(angleDeg.toDouble())
+                val isMajor = i % 6 == 0
+                val innerTickR = outerR - if (isMajor) 5.dp.toPx() else 2.5.dp.toPx()
+                val outerTickR = outerR + if (isMajor) 2.dp.toPx() else 0.5.dp.toPx()
+                drawLine(
+                    color = activeColor.copy(
+                        alpha = if (isListening) (if (isMajor) 0.55f else 0.24f) else (if (isMajor) 0.32f else 0.14f)
+                    ),
+                    start = Offset(
+                        cx + (kotlin.math.cos(rad) * innerTickR).toFloat(),
+                        cy + (kotlin.math.sin(rad) * innerTickR).toFloat()
+                    ),
+                    end = Offset(
+                        cx + (kotlin.math.cos(rad) * outerTickR).toFloat(),
+                        cy + (kotlin.math.sin(rad) * outerTickR).toFloat()
+                    ),
+                    strokeWidth = if (isMajor) 1.6.dp.toPx() else 1.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+
             rotate(degrees = orbitAngle, pivot = center) {
                 drawArc(
                     brush = Brush.sweepGradient(
                         listOf(
                             Color.Transparent,
-                            activeColor.copy(alpha = 0.9f),
-                            primary.copy(alpha = 0.7f),
+                            activeColor.copy(alpha = 0.92f),
+                            primary.copy(alpha = 0.72f),
                             Color.Transparent
                         )
                     ),
@@ -145,7 +170,7 @@ fun VoiceTriggerOrb(
                     useCenter = false,
                     topLeft = Offset(cx - outerR, cy - outerR),
                     size = Size(outerR * 2f, outerR * 2f),
-                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
                 )
             }
 
@@ -153,7 +178,7 @@ fun VoiceTriggerOrb(
             val midR = baseR + 10.dp.toPx()
             rotate(degrees = -orbitAngle * 1.4f, pivot = center) {
                 drawArc(
-                    color = primary.copy(alpha = if (isListening) 0.75f else 0.42f),
+                    color = primary.copy(alpha = if (isListening) 0.78f else 0.45f),
                     startAngle = 40f,
                     sweepAngle = 130f,
                     useCenter = false,
@@ -165,7 +190,7 @@ fun VoiceTriggerOrb(
 
             // Crisp button ring
             drawCircle(
-                color = activeColor.copy(alpha = if (isListening) 0.95f else 0.65f),
+                color = activeColor.copy(alpha = if (isListening) 0.95f else 0.68f),
                 radius = baseR,
                 center = center,
                 style = Stroke(width = 2.dp.toPx())
@@ -175,10 +200,29 @@ fun VoiceTriggerOrb(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(76.dp)
+                .size(78.dp)
                 .clip(CircleShape)
-                .background(surfaceContainer.copy(alpha = 0.94f))
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            surfaceContainer.copy(alpha = 0.98f),
+                            MaterialTheme.colorScheme.background.copy(alpha = 0.96f)
+                        )
+                    )
+                )
         ) {
+            Canvas(modifier = Modifier.size(78.dp)) {
+                drawCircle(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            activeColor.copy(alpha = 0.45f),
+                            Color.Transparent,
+                            primary.copy(alpha = 0.25f)
+                        )
+                    ),
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+            }
             Icon(
                 imageVector = when {
                     isLocked -> Icons.Rounded.Lock

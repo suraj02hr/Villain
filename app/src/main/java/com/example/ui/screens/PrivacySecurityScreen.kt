@@ -1,6 +1,13 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +23,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatterySaver
@@ -50,13 +59,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.NexusSettings
 import com.example.data.OwnerVoiceProfile
@@ -65,6 +83,7 @@ import com.example.ui.PermissionSnapshot
 import com.example.ui.SpeakerAuthStatus
 import com.example.ui.VoiceEnrollmentState
 import com.example.ui.components.AgentRenameDialog
+import com.example.ui.components.CyberHackerDeveloperPlaque
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CinzelFamily
 
@@ -110,6 +129,17 @@ fun PrivacySecurityScreen(
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            val sheenTransition = rememberInfiniteTransition(label = "privacy_sheen")
+            val sheenPhase by sheenTransition.animateFloat(
+                initialValue = -0.35f,
+                targetValue = 1.35f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 4600, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "privacy_sheen_phase"
+            )
+
             Column {
                 Text(
                     text = "Privacy & Security",
@@ -117,17 +147,20 @@ fun PrivacySecurityScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "${stringResource(R.string.creator_mark)} • ${stringResource(R.string.crafted_by_mark)}",
+                    text = "HARDWARE KEYSTORE • ZERO CLOUD RETENTION",
                     fontFamily = CinzelFamily,
                     style = MaterialTheme.typography.labelSmall,
+                    letterSpacing = 1.4.sp,
                     color = ChampagneGold
                 )
             }
 
-            // Hero Security Card
+            // Hero Security Card with precision HUD reticle & sweeping glass sheen
+            val primaryColor = MaterialTheme.colorScheme.primary
+            val secondaryColor = MaterialTheme.colorScheme.secondary
             Card(
                 shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.5f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Box(modifier = Modifier.fillMaxWidth()) {
@@ -137,7 +170,7 @@ fun PrivacySecurityScreen(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(130.dp)
+                            .height(142.dp)
                     )
                     Box(
                         modifier = Modifier
@@ -145,12 +178,75 @@ fun PrivacySecurityScreen(
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(
-                                        MaterialTheme.colorScheme.background.copy(alpha = 0.35f),
+                                        MaterialTheme.colorScheme.background.copy(alpha = 0.30f),
                                         MaterialTheme.colorScheme.background.copy(alpha = 0.94f)
                                     )
                                 )
                             )
                     )
+                    Canvas(modifier = Modifier.matchParentSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val inset = 10.dp.toPx()
+                        val bracket = 14.dp.toPx()
+
+                        // Sweeping precision sheen across banner
+                        val sweepX = w * sheenPhase
+                        val band = w * 0.42f
+                        drawRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    ChampagneGold.copy(alpha = 0.08f),
+                                    primaryColor.copy(alpha = 0.06f),
+                                    Color.Transparent
+                                ),
+                                start = Offset(sweepX - band, 0f),
+                                end = Offset(sweepX + band, h)
+                            )
+                        )
+
+                        // Precision corner L-reticles
+                        val cornerStroke = 1.4.dp.toPx()
+                        val cornerColor = ChampagneGold.copy(alpha = 0.6f)
+                        // Top-left
+                        drawLine(cornerColor, Offset(inset, inset), Offset(inset + bracket, inset), cornerStroke, StrokeCap.Round)
+                        drawLine(cornerColor, Offset(inset, inset), Offset(inset, inset + bracket), cornerStroke, StrokeCap.Round)
+                        // Top-right
+                        drawLine(cornerColor, Offset(w - inset, inset), Offset(w - inset - bracket, inset), cornerStroke, StrokeCap.Round)
+                        drawLine(cornerColor, Offset(w - inset, inset), Offset(w - inset, inset + bracket), cornerStroke, StrokeCap.Round)
+                        // Bottom-right
+                        drawLine(cornerColor, Offset(w - inset, h - inset), Offset(w - inset - bracket, h - inset), cornerStroke, StrokeCap.Round)
+                        drawLine(cornerColor, Offset(w - inset, h - inset), Offset(w - inset, h - inset - bracket), cornerStroke, StrokeCap.Round)
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f),
+                        border = BorderStroke(1.dp, secondaryColor.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(secondaryColor)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "VAULT SEALED",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = secondaryColor
+                            )
+                        }
+                    }
+
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
@@ -161,14 +257,14 @@ fun PrivacySecurityScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Security,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
+                                tint = secondaryColor,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "AES-256-GCM • ZERO CLOUD RETENTION",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary
+                                color = secondaryColor
                             )
                         }
                         Text(
@@ -489,7 +585,13 @@ fun PrivacySecurityScreen(
                 Text("Reset All App Permissions & Encrypted Vault")
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+
+            CyberHackerDeveloperPlaque(
+                modifier = Modifier.testTag("privacy_developer_mark")
+            )
+
+            Spacer(modifier = Modifier.height(22.dp))
         }
     }
 
@@ -511,24 +613,53 @@ private fun PrivacyBulletCard(
     title: String,
     body: String
 ) {
+    val secondaryColor = MaterialTheme.colorScheme.secondary
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            width = 1.dp,
+            brush = Brush.horizontalGradient(
+                listOf(
+                    secondaryColor.copy(alpha = 0.28f),
+                    MaterialTheme.colorScheme.outlineVariant
+                )
+            )
+        ),
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                secondaryColor.copy(alpha = 0.06f),
+                                Color.Transparent
+                            )
+                        ),
+                        size = Size(size.width * 0.45f, size.height)
+                    )
+                }
+                .padding(14.dp),
             verticalAlignment = Alignment.Top
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = title,
-                tint = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier
-                    .padding(top = 2.dp)
-                    .size(20.dp)
-            )
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                border = BorderStroke(1.dp, secondaryColor.copy(alpha = 0.35f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = title,
+                        tint = secondaryColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
             Spacer(modifier = Modifier.width(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium)

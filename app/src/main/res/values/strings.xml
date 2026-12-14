@@ -2,6 +2,7 @@
     <string name="app_name">Nexus</string>
     <string name="creator_mark">Developed by "VILLAIN"</string>
     <string name="crafted_by_mark">Crafted by Suraj</string>
+    <string name="developed_by_suraj">Developed by \"Suraj\"</string>
     <string name="tile_label">Nexus Core</string>
     <string name="notification_channel_name">Nexus Background Core</string>
     <string name="notification_channel_desc">Low-power foreground listener channel for Nexus voice and gesture triggers.</string>

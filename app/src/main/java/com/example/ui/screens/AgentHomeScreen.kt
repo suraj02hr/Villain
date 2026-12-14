@@ -117,6 +117,7 @@ fun AgentHomeScreen(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRequestContactsAndCall: () -> Unit,
+    onToggleFloatingHomeMic: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var commandDraft by remember { mutableStateOf("") }
@@ -343,7 +344,7 @@ fun AgentHomeScreen(
                 onValueChange = { commandDraft = it },
                 placeholder = {
                     Text(
-                        text = "Call Papa • Search Google • Open Instagram",
+                        text = "Call Papa Jii • Search Google • Open Instagram",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -408,7 +409,7 @@ fun AgentHomeScreen(
             val quickTasks = remember(settings.wakeWord) {
                 listOf(
                     "Hey ${settings.wakeWord} open Instagram",
-                    "Call Papa",
+                    "Call Papa Jii",
                     "Open WhatsApp and text hi to John",
                     "Search Google for latest tech",
                     "Open YouTube",
@@ -466,15 +467,29 @@ fun AgentHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = if (exec.result.success) Icons.Rounded.CheckCircle
-                                    else Icons.Rounded.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = if (exec.result.success) MaterialTheme.colorScheme.secondary
-                                    else MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Surface(
+                                    color = if (exec.result.success) MaterialTheme.colorScheme.secondaryContainer
+                                    else MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (exec.result.success) MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                                        else MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                    ),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (exec.result.success) Icons.Rounded.CheckCircle
+                                            else Icons.Rounded.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = if (exec.result.success) MaterialTheme.colorScheme.secondary
+                                            else MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
                                 Text(
                                     text = exec.result.title,
                                     style = MaterialTheme.typography.titleMedium
@@ -556,14 +571,66 @@ fun AgentHomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                color = GoldContainer,
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = null,
+                                        tint = ChampagneGold,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text("Floating Home Mic", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = if (permissions.overlayGranted && permissions.backgroundServiceActive)
+                                        "Drag to move • Drag to edge or hold to hide"
+                                    else "Compact quick-access mic always on screen",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = permissions.overlayGranted && permissions.backgroundServiceActive,
+                            onCheckedChange = onToggleFloatingHomeMic,
+                            modifier = Modifier.testTag("floating_home_mic_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Sensors,
-                                contentDescription = null,
-                                tint = ChampagneGold,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                color = GoldContainer,
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Sensors,
+                                        contentDescription = null,
+                                        tint = ChampagneGold,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text("Wave to Listen", style = MaterialTheme.typography.bodyMedium)
                         }
                         Switch(
@@ -579,13 +646,22 @@ fun AgentHomeScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.FlashlightOn,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FlashlightOn,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text("Wrist Flick -> Torch", style = MaterialTheme.typography.bodyMedium)
                         }
                         Switch(

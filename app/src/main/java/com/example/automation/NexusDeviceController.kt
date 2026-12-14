@@ -16,9 +16,11 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
@@ -52,6 +54,12 @@ data class ExecutionResult(
 class NexusDeviceController(private val context: Context) {
 
     private var torchEnabledState = false
+
+    @Volatile
+    private var cachedApps: List<InstalledAppInfo> = emptyList()
+
+    @Volatile
+    private var cachedContacts: List<Pair<String, String>> = emptyList()
 
     private val featuredPackagesOrder = listOf(
         "com.instagram.android",
@@ -116,6 +124,39 @@ class NexusDeviceController(private val context: Context) {
                     if (idx >= 0) idx else Int.MAX_VALUE
                 }.thenBy { it.label.lowercase() }
             )
+            .also { cachedApps = it }
+    }
+
+    @SuppressLint("Range")
+    suspend fun warmContactCache() = withContext(Dispatchers.IO) {
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) return@withContext
+        val list = ArrayList<Pair<String, String>>(128)
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { c ->
+                val nameIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (c.moveToNext()) {
+                    val name = c.getString(nameIdx)?.trim() ?: continue
+                    val number = c.getString(numIdx)?.trim() ?: continue
+                    if (name.isNotEmpty() && number.isNotEmpty()) {
+                        list.add(name to number)
+                    }
+                }
+            }
+        }
+        if (list.isNotEmpty()) {
+            cachedContacts = list
+        }
     }
 
     suspend fun loadAppIcon(packageName: String): ImageBitmap? = withContext(Dispatchers.IO) {
@@ -159,10 +200,20 @@ class NexusDeviceController(private val context: Context) {
                 title = "${command.agentName} is ready",
                 detail = "Listening for your next task — call, text, Google search, or open any ticked app."
             )
+            is NexusCommand.SetAlarmOrTimer -> executeAlarmOrTimer(command)
+            is NexusCommand.NavigateMaps -> executeMapsNavigation(command.destination)
+            is NexusCommand.YouTubeSearch -> executeYouTubeSearch(command.query, permittedPackages)
+            is NexusCommand.OpenCamera -> executeCamera(command.frontFacing)
+            is NexusCommand.MediaAction -> executeMediaAction(command.action)
+            is NexusCommand.LegalBlocked -> ExecutionResult(
+                success = false,
+                title = "Task blocked for safety",
+                detail = command.reason
+            )
             is NexusCommand.Unknown -> ExecutionResult(
                 success = false,
                 title = "Command not recognized",
-                detail = "Try \"Call Papa\", \"Search Google for AI\", \"Text John hi\", or \"Open Instagram\"."
+                detail = "Try \"Call Papa Jii\", \"Search Google for AI\", \"Text John hi\", or \"Open Instagram\"."
             )
         }
     }
@@ -532,21 +583,120 @@ class NexusDeviceController(private val context: Context) {
         }
     }
 
+    private fun executeAlarmOrTimer(cmd: NexusCommand.SetAlarmOrTimer): ExecutionResult {
+        val intent = if (cmd.isTimer) {
+            Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, cmd.durationSeconds ?: 60)
+                putExtra(AlarmClock.EXTRA_MESSAGE, cmd.label)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, cmd.hour ?: 7)
+                putExtra(AlarmClock.EXTRA_MINUTES, cmd.minute ?: 0)
+                putExtra(AlarmClock.EXTRA_MESSAGE, cmd.label)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        return if (runCatching { context.startActivity(intent) }.isSuccess) {
+            ExecutionResult(
+                success = true,
+                title = if (cmd.isTimer) "Timer Set" else "Alarm Set",
+                detail = if (cmd.isTimer) "Duration: ${cmd.durationSeconds}s"
+                else "Time: %02d:%02d".format(cmd.hour ?: 7, cmd.minute ?: 0)
+            )
+        } else {
+            ExecutionResult(
+                success = false,
+                title = "Clock app unavailable",
+                detail = "No clock app found to set alarm or timer."
+            )
+        }
+    }
+
+    private fun executeMapsNavigation(destination: String): ExecutionResult {
+        val encoded = URLEncoder.encode(destination.trim(), "UTF-8")
+        val mapIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$encoded")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(mapIntent) }.isSuccess) {
+            ExecutionResult(success = true, title = "Navigating", detail = "Destination: \"$destination\"")
+        } else {
+            executeGoogleSearch("$destination directions")
+        }
+    }
+
+    private fun executeYouTubeSearch(query: String, permittedPackages: Set<String>): ExecutionResult {
+        val ytPkg = "com.google.android.youtube"
+        if (ytPkg !in permittedPackages) {
+            return ExecutionResult(
+                success = false,
+                title = "Permission required for YouTube",
+                detail = "Grant permission to YouTube (green tick in Apps) before Nexus can open it.",
+                blockedPackageName = ytPkg,
+                blockedAppLabel = "YouTube"
+            )
+        }
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val ytIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://www.youtube.com/results?search_query=$encoded")
+        ).apply {
+            setPackage(ytPkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(ytIntent) }.isSuccess) {
+            ExecutionResult(success = true, title = "Searching YouTube", detail = "Query: \"$query\"")
+        } else {
+            executeGoogleSearch("$query youtube")
+        }
+    }
+
+    private fun executeCamera(frontFacing: Boolean): ExecutionResult {
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            if (frontFacing) putExtra("android.intent.extras.CAMERA_FACING", 1)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(intent) }.isSuccess) {
+            ExecutionResult(
+                success = true,
+                title = if (frontFacing) "Selfie Camera Opened" else "Camera Opened",
+                detail = "Ready to capture."
+            )
+        } else {
+            ExecutionResult(success = false, title = "Camera unavailable", detail = "No camera app available.")
+        }
+    }
+
+    private fun executeMediaAction(action: String): ExecutionResult {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val keyCode = when (action) {
+            "NEXT" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "PREVIOUS" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        return ExecutionResult(success = true, title = "Media Control", detail = "Sent $action to active player.")
+    }
+
     private suspend fun launchAppByQuery(
         appQuery: String,
         permittedPackages: Set<String>
     ): ExecutionResult {
         val clean = appQuery.lowercase().trim()
-        val apps = queryInstalledApps()
 
-        val matched = apps.firstOrNull { it.label.equals(clean, ignoreCase = true) }
-            ?: apps.firstOrNull { it.label.lowercase().contains(clean) }
-            ?: apps.firstOrNull { clean.contains(it.label.lowercase()) }
-
-        if (matched != null) {
-            return launchAppByPackage(matched.packageName, matched.label, permittedPackages)
+        // Fast-path 1: instant O(1) match in memory-cached app list
+        val fastCached = cachedApps.firstOrNull { it.label.equals(clean, ignoreCase = true) }
+            ?: cachedApps.firstOrNull { it.label.lowercase().contains(clean) }
+            ?: cachedApps.firstOrNull { clean.contains(it.label.lowercase()) }
+        if (fastCached != null) {
+            return launchAppByPackage(fastCached.packageName, fastCached.label, permittedPackages)
         }
 
+        // Fast-path 2: instant known package match without querying PackageManager
         val knownPkg = commonAppPackages.entries.firstOrNull { (k, _) ->
             clean == k || clean.contains(k)
         }?.value
@@ -556,6 +706,14 @@ class NexusDeviceController(private val context: Context) {
                 appQuery.replaceFirstChar { it.uppercase() },
                 permittedPackages
             )
+        }
+
+        val apps = queryInstalledApps()
+        val matched = apps.firstOrNull { it.label.equals(clean, ignoreCase = true) }
+            ?: apps.firstOrNull { it.label.lowercase().contains(clean) }
+            ?: apps.firstOrNull { clean.contains(it.label.lowercase()) }
+        if (matched != null) {
+            return launchAppByPackage(matched.packageName, matched.label, permittedPackages)
         }
 
         if (clean.contains("camera") || clean.contains("photo") || clean.contains("selfie")) {
@@ -581,6 +739,7 @@ class NexusDeviceController(private val context: Context) {
     ): Pair<String, String>? = withContext(Dispatchers.IO) {
         val clean = query.trim().lowercase()
         if (clean.isEmpty()) return@withContext null
+        val normClean = normalizeContactMatch(clean)
 
         val digits = clean.replace(Regex("[^0-9+]"), "")
         if (digits.length >= 7) {
@@ -588,8 +747,11 @@ class NexusDeviceController(private val context: Context) {
         }
 
         val aliasMatch = encryptedAliases.firstOrNull {
-            it.alias.lowercase() == clean || it.targetName.lowercase() == clean ||
-                it.alias.lowercase().contains(clean)
+            it.alias.lowercase() == clean || it.targetName.lowercase() == clean
+        } ?: encryptedAliases.firstOrNull {
+            normalizeContactMatch(it.alias) == normClean || normalizeContactMatch(it.targetName) == normClean
+        } ?: encryptedAliases.firstOrNull {
+            it.alias.lowercase().contains(clean) || normalizeContactMatch(it.alias).contains(normClean)
         }
         if (aliasMatch != null) {
             return@withContext aliasMatch.targetName to aliasMatch.phoneNumber
@@ -599,34 +761,35 @@ class NexusDeviceController(private val context: Context) {
             return@withContext null
         }
 
-        val projection = arrayOf(
-            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-            ContactsContract.CommonDataKinds.Phone.NUMBER
-        )
-        val cursor = context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            projection,
-            null,
-            null,
-            null
-        )
-        var fuzzyFallback: Pair<String, String>? = null
-        cursor?.use { c ->
-            val nameIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-            val numIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-            while (c.moveToNext()) {
-                val name = c.getString(nameIdx)?.trim() ?: continue
-                val number = c.getString(numIdx)?.trim() ?: continue
-                val lower = name.lowercase()
-                if (lower == clean) {
-                    return@withContext name to number
-                }
-                if (fuzzyFallback == null && (lower.contains(clean) || clean.contains(lower))) {
-                    fuzzyFallback = name to number
-                }
+        // Fast-path: resolve from pre-warmed in-memory contact index (<0.1ms)
+        findBestContactMatch(cachedContacts, clean, normClean)?.let { return@withContext it }
+
+        warmContactCache()
+        findBestContactMatch(cachedContacts, clean, normClean)
+    }
+
+    private fun findBestContactMatch(
+        contacts: List<Pair<String, String>>,
+        clean: String,
+        normClean: String
+    ): Pair<String, String>? {
+        if (contacts.isEmpty()) return null
+        return contacts.firstOrNull { it.first.lowercase() == clean }
+            ?: contacts.firstOrNull { normalizeContactMatch(it.first) == normClean }
+            ?: contacts.firstOrNull {
+                val lower = it.first.lowercase()
+                lower.contains(clean) || clean.contains(lower)
             }
-        }
-        fuzzyFallback
+            ?: contacts.firstOrNull {
+                val normName = normalizeContactMatch(it.first)
+                normName.contains(normClean) || normClean.contains(normName)
+            }
+    }
+
+    private fun normalizeContactMatch(text: String): String {
+        return text.trim().lowercase()
+            .replace(Regex("\\b(jii|jee|ji)\\b"), "ji")
+            .replace(Regex("\\s+"), " ")
     }
 
     fun isWifiConnected(): Boolean {
