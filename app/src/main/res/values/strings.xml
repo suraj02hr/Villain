@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Nexus</string>
+    <string name="creator_mark">Developed by "VILLAIN"</string>
+    <string name="crafted_by_mark">Crafted by Suraj</string>
+    <string name="tile_label">Nexus Core</string>
+    <string name="accessibility_service_description">Optional zero-cloud bridge allowing Nexus to execute verified owner voice and gesture commands such as navigating apps, quick settings, or messaging screens locally on-device.</string>
+    <string name="notification_channel_name">Nexus Background Core</string>
+    <string name="notification_channel_desc">Low-power foreground listener channel for Nexus voice and gesture triggers.</string>
+    <string name="notification_title">Nexus Vault Active</string>
+    <string name="notification_body">Zero-cloud AES-256 guard ready • Battery Guard enabled</string>
+    <string name="cd_nexus_orb">Nexus neural voice core indicator</string>
+    <string name="cd_security_banner">Nexus hardware security encryption visualization</string>
+    <string name="error_mic_permission">Microphone access is required for on-device voice commands and owner voiceprint lock.</string>
+    <string name="error_contacts_permission">Contacts permission lets Nexus resolve names like Papa or John locally on your device.</string>
+</resources>

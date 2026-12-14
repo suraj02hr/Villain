@@ -1,0 +1,6 @@
+{
+  "name": "Nexus",
+  "description": "Zero-cloud, AES-256 encrypted voice and gesture assistant for Android supporting Hindi, Hinglish, and English. Created by villain.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
