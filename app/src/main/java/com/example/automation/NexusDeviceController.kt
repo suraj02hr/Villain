@@ -23,7 +23,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
 import com.example.data.DecryptedContactAlias
-import com.example.service.NexusAccessibilityService
 import com.example.voice.DesiredToggleState
 import com.example.voice.NexusCommand
 import com.example.voice.SystemControlTarget
@@ -43,8 +42,7 @@ data class ExecutionResult(
     val detail: String,
     val needsPermission: String? = null,
     val blockedPackageName: String? = null,
-    val blockedAppLabel: String? = null,
-    val usedAccessibilityBridge: Boolean = false
+    val blockedAppLabel: String? = null
 )
 
 /**
@@ -328,15 +326,10 @@ class NexusDeviceController(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (runCatching { context.startActivity(waIntent) }.isSuccess) {
-                val bridgeActive = NexusAccessibilityService.isRunning()
-                if (bridgeActive) {
-                    NexusAccessibilityService.queuePendingAction("WHATSAPP_SEND")
-                }
                 return ExecutionResult(
                     success = true,
                     title = "WhatsApp ready for ${resolved.first}",
-                    detail = "Message: \"$messageBody\"",
-                    usedAccessibilityBridge = bridgeActive
+                    detail = "Message: \"$messageBody\""
                 )
             }
         }
@@ -434,26 +427,19 @@ class NexusDeviceController(private val context: Context) {
             SystemControlTarget.VOLUME_DOWN -> adjustAudio(AudioManager.ADJUST_LOWER, "Volume decreased")
             SystemControlTarget.MUTE -> setRingerSilent(silent = true)
             SystemControlTarget.UNMUTE -> setRingerSilent(silent = false)
-            SystemControlTarget.NAV_BACK -> performAccessibilityGlobal(
-                NexusAccessibilityService.GlobalAction.BACK,
-                "Navigated Back"
+            SystemControlTarget.NAV_BACK -> openSettingsScreen(
+                Settings.ACTION_SETTINGS,
+                "System Settings",
+                "Use device Back gesture/button to return."
             )
-            SystemControlTarget.NAV_HOME -> performAccessibilityGlobal(
-                NexusAccessibilityService.GlobalAction.HOME,
-                "Navigated Home"
+            SystemControlTarget.NAV_HOME -> navigateHomeScreen()
+            SystemControlTarget.NAV_RECENTS -> navigateHomeScreen()
+            SystemControlTarget.NOTIFICATIONS -> openSettingsScreen(
+                Settings.ACTION_SETTINGS,
+                "System Settings",
+                "Opened Android settings."
             )
-            SystemControlTarget.NAV_RECENTS -> performAccessibilityGlobal(
-                NexusAccessibilityService.GlobalAction.RECENTS,
-                "Opened Recents"
-            )
-            SystemControlTarget.NOTIFICATIONS -> performAccessibilityGlobal(
-                NexusAccessibilityService.GlobalAction.NOTIFICATIONS,
-                "Opened Notifications"
-            )
-            SystemControlTarget.QUICK_SETTINGS -> performAccessibilityGlobal(
-                NexusAccessibilityService.GlobalAction.QUICK_SETTINGS,
-                "Opened Quick Settings"
-            )
+            SystemControlTarget.QUICK_SETTINGS -> openConnectivityPanel(isWifi = true)
         }
     }
 
@@ -534,24 +520,15 @@ class NexusDeviceController(private val context: Context) {
         }
     }
 
-    private fun performAccessibilityGlobal(
-        action: NexusAccessibilityService.GlobalAction,
-        title: String
-    ): ExecutionResult {
-        val performed = NexusAccessibilityService.performAction(action)
-        return if (performed) {
-            ExecutionResult(
-                success = true,
-                title = title,
-                detail = "Executed via Accessibility Bridge.",
-                usedAccessibilityBridge = true
-            )
+    private fun navigateHomeScreen(): ExecutionResult {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(homeIntent) }.isSuccess) {
+            ExecutionResult(success = true, title = "Home Screen", detail = "Navigated to launcher home.")
         } else {
-            ExecutionResult(
-                success = false,
-                title = "Accessibility Bridge off",
-                detail = "Enable Nexus in Accessibility Settings for system navigation gestures."
-            )
+            ExecutionResult(success = false, title = "Home unavailable", detail = "Could not open home launcher.")
         }
     }
 

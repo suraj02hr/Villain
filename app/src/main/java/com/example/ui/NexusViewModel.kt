@@ -6,7 +6,6 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.os.BatteryManager
-import android.provider.Settings
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -24,7 +23,6 @@ import com.example.gesture.DetectedGesture
 import com.example.gesture.HandGestureController
 import com.example.security.AndroidKeystoreCryptoEngine
 import com.example.security.SecuritySelfTestResult
-import com.example.service.NexusAccessibilityService
 import com.example.service.NexusAssistantService
 import com.example.voice.DesiredToggleState
 import com.example.voice.DetectedLanguage
@@ -47,7 +45,6 @@ data class PermissionSnapshot(
     val contactsGranted: Boolean = false,
     val callGranted: Boolean = false,
     val cameraGranted: Boolean = false,
-    val accessibilityActive: Boolean = false,
     val backgroundServiceActive: Boolean = false
 )
 
@@ -217,7 +214,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             contactsGranted = deviceController.hasPermission(Manifest.permission.READ_CONTACTS),
             callGranted = deviceController.hasPermission(Manifest.permission.CALL_PHONE),
             cameraGranted = deviceController.hasPermission(Manifest.permission.CAMERA),
-            accessibilityActive = NexusAccessibilityService.isRunning(),
             backgroundServiceActive = NexusAssistantService.isServiceRunning.value
         )
         val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
@@ -532,13 +528,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             if (enable) NexusAssistantService.start(ctx) else NexusAssistantService.stop(ctx)
             refreshSystemSnapshot()
         }
-    }
-
-    fun openAccessibilitySettings() {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { getApplication<Application>().startActivity(intent) }
     }
 
     fun runSecuritySelfTest() {

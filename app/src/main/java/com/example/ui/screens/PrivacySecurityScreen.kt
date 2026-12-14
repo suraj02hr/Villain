@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudOff
@@ -93,7 +92,6 @@ fun PrivacySecurityScreen(
     onUnlockEditSession: () -> Unit,
     onLockEditSession: () -> Unit,
     onUpdateWakeWord: (String) -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
     onWipeAllVault: () -> Unit,
     onRequestMicPermission: () -> Unit,
     modifier: Modifier = Modifier
@@ -477,47 +475,6 @@ fun PrivacySecurityScreen(
                 title = "Zero-Lag Battery Guard ($batteryPercent%)",
                 body = "Uses zero CPU wake-locks and automatically pauses sensors when your screen turns off so background operation never drains battery."
             )
-
-            // Accessibility Bridge + Wipe
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shape = MaterialTheme.shapes.large,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AccessibilityNew,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text("Accessibility Bridge", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                text = if (permissions.accessibilityActive) "Active for cross-app actions"
-                                else "Optional: enables global Back/Home & auto-send",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    FilledTonalButton(onClick = onOpenAccessibilitySettings) {
-                        Text(if (permissions.accessibilityActive) "Manage" else "Enable")
-                    }
-                }
-            }
 
             OutlinedButton(
                 onClick = onWipeAllVault,

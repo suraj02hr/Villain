@@ -3,7 +3,6 @@
     <string name="creator_mark">Developed by "VILLAIN"</string>
     <string name="crafted_by_mark">Crafted by Suraj</string>
     <string name="tile_label">Nexus Core</string>
-    <string name="accessibility_service_description">Optional zero-cloud bridge allowing Nexus to execute verified owner voice and gesture commands such as navigating apps, quick settings, or messaging screens locally on-device.</string>
     <string name="notification_channel_name">Nexus Background Core</string>
     <string name="notification_channel_desc">Low-power foreground listener channel for Nexus voice and gesture triggers.</string>
     <string name="notification_title">Nexus Vault Active</string>

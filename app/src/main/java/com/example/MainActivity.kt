@@ -438,7 +438,6 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             onUpdateWakeWord = { word ->
                                 requireOwnerEdit { viewModel.updateWakeWord(word) }
                             },
-                            onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,
                             onWipeAllVault = {
                                 requireOwnerEdit { viewModel.wipeAllVaultData() }
                             },
