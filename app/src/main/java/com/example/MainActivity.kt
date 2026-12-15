@@ -96,6 +96,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ai.configureAppCheck
 import com.example.service.NexusAssistantService
 import com.example.ui.NexusViewModel
 import com.example.ui.screens.AgentHomeScreen
@@ -105,6 +106,7 @@ import com.example.ui.screens.PrivacySecurityScreen
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.GoldContainer
 import com.example.ui.theme.NexusTheme
+import com.example.voice.VoicePipelinePhase
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_APPS = "apps"
@@ -125,6 +127,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -184,6 +187,9 @@ fun NexusRootApp(viewModel: NexusViewModel) {
     val permittedApps by viewModel.permittedApps.collectAsStateWithLifecycle()
     val ownerProfile by viewModel.ownerProfile.collectAsStateWithLifecycle()
     val speechState by viewModel.speechState.collectAsStateWithLifecycle()
+    val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
+    val lastPipelineLatencyMs by viewModel.lastPipelineLatencyMs.collectAsStateWithLifecycle()
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val appIcons by viewModel.appIcons.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
@@ -366,6 +372,8 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                         AlwaysOnVoiceDock(
                             agentName = settings.wakeWord,
                             isListening = speechState.isListening || speakerAuth.isVerifying,
+                            isSpeaking = isSpeaking,
+                            phase = speechState.phase,
                             isAgentActive = permissions.backgroundServiceActive || speechState.isListening,
                             partialText = speechState.partialText,
                             errorMessage = speechState.errorMessage,
@@ -448,6 +456,9 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                         AgentHomeScreen(
                             settings = settings,
                             speechState = speechState,
+                            isSpeaking = isSpeaking,
+                            pendingConfirmation = pendingConfirmation,
+                            lastPipelineLatencyMs = lastPipelineLatencyMs,
                             speakerAuth = speakerAuth,
                             hasEnrolledVoice = ownerProfile != null,
                             lastExecution = lastExecution,
@@ -458,6 +469,17 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             hasProximitySensor = viewModel.gestureController.hasProximitySensor,
                             hasAccelSensor = viewModel.gestureController.hasAccelSensor,
                             onOrbClick = viewModel::toggleListening,
+                            onStopSpeaking = viewModel::stopSpeaking,
+                            onConfirmPending = viewModel::confirmPendingAction,
+                            onCancelPending = viewModel::cancelPendingAction,
+                            onSelectDisambiguatedContact = viewModel::selectAmbiguousContact,
+                            onChangeDraftStyle = viewModel::changeDraftStyle,
+                            onShortenDraft = viewModel::shortenDraftMessage,
+                            onChangeDraftMessage = viewModel::requestDraftRedictate,
+                            onSelectSpeechLanguage = viewModel::setSpeechLanguage,
+                            onSetAutoSendMessages = { enable ->
+                                requireOwnerEdit { viewModel.setAutoSendMessages(enable) }
+                            },
                             onRunCommand = viewModel::processTextCommand,
                             onVerifyOwnerNow = viewModel::verifyOwnerVoiceNow,
                             onLockSession = viewModel::lockVoiceSession,
@@ -588,6 +610,8 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                     AlwaysOnVoiceDock(
                         agentName = settings.wakeWord,
                         isListening = speechState.isListening || speakerAuth.isVerifying,
+                        isSpeaking = isSpeaking,
+                        phase = speechState.phase,
                         isAgentActive = permissions.backgroundServiceActive || speechState.isListening,
                         partialText = speechState.partialText,
                         errorMessage = speechState.errorMessage,
@@ -607,6 +631,8 @@ fun NexusRootApp(viewModel: NexusViewModel) {
 private fun AlwaysOnVoiceDock(
     agentName: String,
     isListening: Boolean,
+    isSpeaking: Boolean,
+    phase: VoicePipelinePhase,
     isAgentActive: Boolean,
     partialText: String,
     errorMessage: String?,
@@ -683,12 +709,15 @@ private fun AlwaysOnVoiceDock(
                         text = when {
                             isListening && partialText.isNotBlank() -> "\"$partialText\""
                             isListening -> "Listening... Speak your command"
+                            phase == VoicePipelinePhase.PROCESSING -> "Thinking & matching intent..."
+                            phase == VoicePipelinePhase.AWAITING_CONFIRMATION -> "Tap Confirm or say Yes / Haan"
+                            isSpeaking -> "Speaking... Tap mic to interrupt"
                             errorMessage != null -> errorMessage
                             else -> "Tap Mic • Talk to $agentName"
                         },
                         style = MaterialTheme.typography.titleSmall,
                         color = when {
-                            isListening -> MaterialTheme.colorScheme.primary
+                            isListening || phase == VoicePipelinePhase.PROCESSING -> MaterialTheme.colorScheme.primary
                             errorMessage != null -> MaterialTheme.colorScheme.error
                             else -> MaterialTheme.colorScheme.onSurface
                         },
@@ -696,7 +725,7 @@ private fun AlwaysOnVoiceDock(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isAgentActive) "Agent active • All legal tasks ready"
+                        text = if (isAgentActive) "Agent active • Hindi & Indian English ready"
                         else "Opens mic & activates agent anywhere",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -707,7 +736,7 @@ private fun AlwaysOnVoiceDock(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Surface(
-                color = if (isListening || isAgentActive) GoldContainer
+                color = if (isListening || isAgentActive || isSpeaking) GoldContainer
                 else MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(16.dp)
             ) {
@@ -718,15 +747,21 @@ private fun AlwaysOnVoiceDock(
                     Icon(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = null,
-                        tint = if (isListening || isAgentActive) ChampagneGold
+                        tint = if (isListening || isAgentActive || isSpeaking) ChampagneGold
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(13.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (isListening) "LIVE" else if (isAgentActive) "ACTIVE" else "READY",
+                        text = when {
+                            isListening -> "LIVE"
+                            phase == VoicePipelinePhase.PROCESSING -> "THINK"
+                            isSpeaking -> "VOICE"
+                            isAgentActive -> "ACTIVE"
+                            else -> "READY"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isListening || isAgentActive) ChampagneGold
+                        color = if (isListening || isAgentActive || isSpeaking) ChampagneGold
                         else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }

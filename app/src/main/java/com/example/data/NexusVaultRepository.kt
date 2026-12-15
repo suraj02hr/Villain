@@ -28,7 +28,8 @@ data class NexusSettings(
     val liveCameraGestureEnabled: Boolean = false,
     val backgroundServiceEnabled: Boolean = false,
     val speechLanguageCode: String = "AUTO",
-    val ownerEditLockEnabled: Boolean = false
+    val ownerEditLockEnabled: Boolean = false,
+    val autoSendMessagesEnabled: Boolean = true
 )
 
 data class DecryptedContactAlias(
@@ -84,6 +85,7 @@ class NexusVaultRepository(
         val BACKGROUND_SERVICE = booleanPreferencesKey("background_service")
         val SPEECH_LANGUAGE = stringPreferencesKey("speech_language")
         val OWNER_EDIT_LOCK = booleanPreferencesKey("owner_edit_lock")
+        val AUTO_SEND_MESSAGES = booleanPreferencesKey("auto_send_messages")
         val PERMITTED_APPS_ENC = stringPreferencesKey("permitted_apps_encrypted")
     }
 
@@ -109,7 +111,8 @@ class NexusVaultRepository(
             liveCameraGestureEnabled = prefs[Keys.LIVE_CAMERA_GESTURE] ?: false,
             backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: false,
             speechLanguageCode = prefs[Keys.SPEECH_LANGUAGE] ?: "AUTO",
-            ownerEditLockEnabled = prefs[Keys.OWNER_EDIT_LOCK] ?: false
+            ownerEditLockEnabled = prefs[Keys.OWNER_EDIT_LOCK] ?: false,
+            autoSendMessagesEnabled = prefs[Keys.AUTO_SEND_MESSAGES] ?: true
         )
     }
 
@@ -255,6 +258,10 @@ class NexusVaultRepository(
 
     suspend fun updateOwnerEditLock(enabled: Boolean) {
         context.nexusDataStore.edit { it[Keys.OWNER_EDIT_LOCK] = enabled }
+    }
+
+    suspend fun updateAutoSendMessages(enabled: Boolean) {
+        context.nexusDataStore.edit { it[Keys.AUTO_SEND_MESSAGES] = enabled }
     }
 
     suspend fun togglePermittedApp(packageName: String) {

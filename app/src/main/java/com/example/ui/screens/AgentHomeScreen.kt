@@ -42,16 +42,22 @@ import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -80,7 +86,9 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.NexusSettings
 import com.example.gesture.DetectedGesture
+import com.example.messaging.MessageOutputStyle
 import com.example.ui.LastExecutionCard
+import com.example.ui.PendingConfirmationUi
 import com.example.ui.PermissionSnapshot
 import com.example.ui.SpeakerAuthStatus
 import com.example.ui.components.AgentRenameDialog
@@ -90,11 +98,15 @@ import com.example.ui.theme.CinzelFamily
 import com.example.ui.theme.GoldContainer
 import com.example.voice.SpeechEngineState
 import com.example.voice.SystemControlTarget
+import com.example.voice.VoicePipelinePhase
 
 @Composable
 fun AgentHomeScreen(
     settings: NexusSettings,
     speechState: SpeechEngineState,
+    isSpeaking: Boolean,
+    pendingConfirmation: PendingConfirmationUi?,
+    lastPipelineLatencyMs: Long?,
     speakerAuth: SpeakerAuthStatus,
     hasEnrolledVoice: Boolean,
     lastExecution: LastExecutionCard?,
@@ -105,6 +117,15 @@ fun AgentHomeScreen(
     hasProximitySensor: Boolean,
     hasAccelSensor: Boolean,
     onOrbClick: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onConfirmPending: () -> Unit,
+    onCancelPending: () -> Unit,
+    onSelectDisambiguatedContact: (String, String) -> Unit,
+    onChangeDraftStyle: (MessageOutputStyle) -> Unit,
+    onShortenDraft: () -> Unit,
+    onChangeDraftMessage: () -> Unit,
+    onSelectSpeechLanguage: (String) -> Unit,
+    onSetAutoSendMessages: (Boolean) -> Unit,
     onRunCommand: (String) -> Unit,
     onVerifyOwnerNow: () -> Unit,
     onLockSession: () -> Unit,
@@ -313,19 +334,114 @@ fun AgentHomeScreen(
                     isLocked -> "Tap orb to verify your voiceprint"
                     speechState.isListening && speechState.partialText.isNotBlank() ->
                         "\"${speechState.partialText}\""
-                    speechState.isListening -> "Listening (English • Hinglish • Hindi)..."
+                    speechState.isListening -> "Listening (${speechState.activeLocaleTag})..."
+                    speechState.phase == VoicePipelinePhase.PROCESSING -> "Understanding command..."
+                    speechState.phase == VoicePipelinePhase.AWAITING_CONFIRMATION -> "Awaiting confirmation..."
+                    isSpeaking -> "Speaking... (Tap Stop or Orb to interrupt)"
                     speechState.errorMessage != null -> speechState.errorMessage
-                    else -> "Tap orb & command: Call, Text, Google Search, or Open Apps"
+                    else -> "Tap orb & speak in Hindi, Hinglish, or English"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = when {
                     isLocked || speechState.errorMessage != null -> MaterialTheme.colorScheme.error
-                    speechState.isListening -> MaterialTheme.colorScheme.primary
+                    speechState.isListening || speechState.phase == VoicePipelinePhase.PROCESSING ->
+                        MaterialTheme.colorScheme.primary
+                    speechState.phase == VoicePipelinePhase.AWAITING_CONFIRMATION || isSpeaking -> ChampagneGold
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 12.dp)
             )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Speech Language Mode Selector + Interrupt TTS chip
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val langLabel = when (settings.speechLanguageCode) {
+                    "hi-IN" -> "HI-IN • हिन्दी"
+                    "en-IN" -> "EN-IN • India"
+                    else -> "AUTO • HI/EN"
+                }
+                val nextLang = when (settings.speechLanguageCode) {
+                    "AUTO" -> "hi-IN"
+                    "hi-IN" -> "en-IN"
+                    else -> "AUTO"
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onSelectSpeechLanguage(nextLang) }
+                        .testTag("speech_language_toggle")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Translate,
+                            contentDescription = "Switch voice language",
+                            tint = ChampagneGold,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = langLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+
+                if (lastPipelineLatencyMs != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Text(
+                            text = "${lastPipelineLatencyMs}ms",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+
+                if (isSpeaking) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onStopSpeaking)
+                            .testTag("stop_speaking_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "Stop speaking",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Stop Voice",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
 
             if (lastGesture != null) {
                 Spacer(modifier = Modifier.height(4.dp))
@@ -410,12 +526,12 @@ fun AgentHomeScreen(
                 listOf(
                     "Hey ${settings.wakeWord} open Instagram",
                     "Call Papa Jii",
-                    "Open WhatsApp and text hi to John",
+                    "WhatsApp par Papa ko Hinglish mein message bhejo: Main ghar aa raha hoon",
+                    "Instagram par Rahul ko DM karo",
                     "Search Google for latest tech",
                     "Open YouTube",
                     "Open Snapchat",
-                    "Open Telegram",
-                    "Open Facebook"
+                    "Open Telegram"
                 )
             }
 
@@ -446,6 +562,286 @@ fun AgentHomeScreen(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+
+            // Safety Confirmation / Social Messaging Draft / Contact Disambiguation Card
+            AnimatedVisibility(visible = pendingConfirmation != null, enter = fadeIn(), exit = fadeOut()) {
+                pendingConfirmation?.let { pending ->
+                    val draft = pending.messageDraft
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                        border = BorderStroke(1.2.dp, ChampagneGold.copy(alpha = 0.75f)),
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .testTag("pending_confirmation_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (draft != null && pending.autoSendUponSelection && pending.candidates.size > 1) {
+                                Text(
+                                    text = "RECIPIENT CHECK • ${draft.platform.displayName.uppercase()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChampagneGold
+                                )
+                                Text(
+                                    text = "Multiple contacts match \"${draft.recipientQuery}\" — choose exact recipient to open ${draft.platform.displayName}:",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                pending.candidates.forEachIndexed { idx, (name, phone) ->
+                                    FilledTonalButton(
+                                        onClick = { onSelectDisambiguatedContact(name, phone) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("disambiguate_contact_$idx")
+                                    ) {
+                                        Text("$name • $phone")
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onCancelPending,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cancel_action_btn")
+                                ) {
+                                    Text("Cancel")
+                                }
+                            } else if (draft != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        color = GoldContainer,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f))
+                                    ) {
+                                        Text(
+                                            text = "${draft.platform.displayName.uppercase()} DRAFT",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ChampagneGold,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        color = if (draft.isPlatformInstalled) MaterialTheme.colorScheme.secondaryContainer
+                                        else MaterialTheme.colorScheme.errorContainer,
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text(
+                                            text = if (draft.isPlatformInstalled) "App Ready" else "Not Installed",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (draft.isPlatformInstalled) MaterialTheme.colorScheme.secondary
+                                            else MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
+                                val handleDisplay = draft.phoneOrHandle?.let { " ($it)" }.orEmpty()
+                                Text(
+                                    text = "To: ${draft.selectedContactName}$handleDisplay",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+
+                                if (pending.candidates.size > 1) {
+                                    Text(
+                                        text = "Multiple contacts match \"${draft.recipientQuery}\" — pick exact contact:",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    pending.candidates.forEachIndexed { idx, (name, phone) ->
+                                        FilledTonalButton(
+                                            onClick = { onSelectDisambiguatedContact(name, phone) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("disambiguate_contact_$idx")
+                                        ) {
+                                            Text("$name • $phone")
+                                        }
+                                    }
+                                }
+
+                                // Language / Style Switcher Chips (Hinglish default, English, Hindi)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    MessageOutputStyle.entries.forEach { styleOption ->
+                                        val selected = draft.style == styleOption
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = { onChangeDraftStyle(styleOption) },
+                                            label = {
+                                                Text(
+                                                    text = styleOption.label,
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = GoldContainer,
+                                                selectedLabelColor = ChampagneGold
+                                            ),
+                                            modifier = Modifier.testTag("draft_style_${styleOption.name.lowercase()}")
+                                        )
+                                    }
+                                }
+
+                                // Draft Message Preview Box
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (draft.isConverting) {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                color = ChampagneGold
+                                            )
+                                        }
+                                        Text(
+                                            text = when {
+                                                draft.awaitingDictationForBody ->
+                                                    "Tap the mic (or type above) and say your message for ${draft.selectedContactName}."
+                                                draft.preparedMessage.isBlank() -> "Preparing message..."
+                                                else -> draft.preparedMessage
+                                            },
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = if (draft.awaitingDictationForBody)
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.testTag("draft_preview_text")
+                                        )
+                                    }
+                                }
+
+                                Text(
+                                    text = draft.capabilityNote,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onShortenDraft,
+                                        enabled = !draft.awaitingDictationForBody && draft.preparedMessage.isNotBlank() && !draft.isConverting,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("draft_shorter_btn")
+                                    ) {
+                                        Text("Shorter", maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onChangeDraftMessage,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("draft_change_btn")
+                                    ) {
+                                        Text("Change", maxLines = 1)
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onCancelPending,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("cancel_action_btn")
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                    Button(
+                                        onClick = onConfirmPending,
+                                        enabled = !draft.awaitingDictationForBody &&
+                                            draft.preparedMessage.isNotBlank() &&
+                                            pending.candidates.size <= 1 &&
+                                            !draft.isConverting &&
+                                            draft.isPlatformInstalled,
+                                        modifier = Modifier
+                                            .weight(1.4f)
+                                            .testTag("confirm_action_btn")
+                                    ) {
+                                        Text(
+                                            text = "Open ${draft.platform.displayName}",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "Safety Check",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChampagneGold
+                                )
+                                Text(
+                                    text = pending.summary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (pending.candidates.size > 1) {
+                                    pending.candidates.forEachIndexed { idx, (name, phone) ->
+                                        FilledTonalButton(
+                                            onClick = { onSelectDisambiguatedContact(name, phone) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("disambiguate_contact_$idx")
+                                        ) {
+                                            Text("$name • $phone")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onCancelPending,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("cancel_action_btn")
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = onCancelPending,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("cancel_action_btn")
+                                        ) {
+                                            Text("Cancel")
+                                        }
+                                        Button(
+                                            onClick = onConfirmPending,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("confirm_action_btn")
+                                        ) {
+                                            Text("Confirm")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Execution Result Card
             AnimatedVisibility(visible = lastExecution != null, enter = fadeIn(), exit = fadeOut()) {
@@ -490,10 +886,22 @@ fun AgentHomeScreen(
                                     }
                                 }
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = exec.result.title,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = exec.result.title,
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    val metaParts = buildList {
+                                        add(exec.sourceLabel)
+                                        exec.latencyMs?.let { add("${it}ms") }
+                                        exec.confidencePercent?.let { add("${it}%") }
+                                    }
+                                    Text(
+                                        text = metaParts.joinToString(" • "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ChampagneGold
+                                    )
+                                }
                             }
                             Text(
                                 text = exec.result.detail,
@@ -501,7 +909,18 @@ fun AgentHomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            if (exec.result.blockedPackageName != null && exec.result.blockedAppLabel != null) {
+                            if (exec.result.ambiguousContacts.isNotEmpty()) {
+                                exec.result.ambiguousContacts.forEachIndexed { idx, (name, phone) ->
+                                    FilledTonalButton(
+                                        onClick = { onSelectDisambiguatedContact(name, phone) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("result_contact_choice_$idx")
+                                    ) {
+                                        Text("Call $name ($phone)")
+                                    }
+                                }
+                            } else if (exec.result.blockedPackageName != null && exec.result.blockedAppLabel != null) {
                                 FilledTonalButton(
                                     onClick = {
                                         onGrantAndLaunchBlockedApp(
@@ -606,6 +1025,49 @@ fun AgentHomeScreen(
                             checked = permissions.overlayGranted && permissions.backgroundServiceActive,
                             onCheckedChange = onToggleFloatingHomeMic,
                             modifier = Modifier.testTag("floating_home_mic_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                color = GoldContainer,
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                                        contentDescription = null,
+                                        tint = ChampagneGold,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text("Auto-Send Voice Messages", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = if (settings.autoSendMessagesEnabled)
+                                        "One command opens chat directly when recipient is verified"
+                                    else "Always preview & confirm message drafts first",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = settings.autoSendMessagesEnabled,
+                            onCheckedChange = onSetAutoSendMessages,
+                            modifier = Modifier.testTag("auto_send_messages_switch")
                         )
                     }
 

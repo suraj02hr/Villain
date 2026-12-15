@@ -25,6 +25,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
 import com.example.data.DecryptedContactAlias
+import com.example.messaging.DeliveryCapability
+import com.example.messaging.SocialMessageDispatchRequest
+import com.example.messaging.SocialMessagingRouter
+import com.example.messaging.SocialPlatform
 import com.example.voice.DesiredToggleState
 import com.example.voice.NexusCommand
 import com.example.voice.SystemControlTarget
@@ -44,7 +48,9 @@ data class ExecutionResult(
     val detail: String,
     val needsPermission: String? = null,
     val blockedPackageName: String? = null,
-    val blockedAppLabel: String? = null
+    val blockedAppLabel: String? = null,
+    val ambiguousContacts: List<Pair<String, String>> = emptyList(),
+    val deliveryCapability: DeliveryCapability? = null
 )
 
 /**
@@ -52,6 +58,8 @@ data class ExecutionResult(
  * app launching (with user green-tick permission enforcement), and hardware/system actions.
  */
 class NexusDeviceController(private val context: Context) {
+
+    val socialRouter = SocialMessagingRouter(context)
 
     private var torchEnabledState = false
 
@@ -205,6 +213,36 @@ class NexusDeviceController(private val context: Context) {
             is NexusCommand.YouTubeSearch -> executeYouTubeSearch(command.query, permittedPackages)
             is NexusCommand.OpenCamera -> executeCamera(command.frontFacing)
             is NexusCommand.MediaAction -> executeMediaAction(command.action)
+            is NexusCommand.MessageDraftNeeded -> ExecutionResult(
+                success = false,
+                title = "Message text needed",
+                detail = "Tell Nexus what to write to ${command.recipientQuery} on ${SocialPlatform.fromId(command.platform).displayName}."
+            )
+            is NexusCommand.MessageFollowUp -> ExecutionResult(
+                success = false,
+                title = "No active message draft",
+                detail = "Prepare a message first, e.g. \"WhatsApp par Papa ko message bhejo\"."
+            )
+            is NexusCommand.ConfirmAction -> ExecutionResult(
+                success = false,
+                title = "Nothing pending to confirm",
+                detail = "Speak a command first, such as \"Call Papa Jii\" or \"Open Instagram\"."
+            )
+            is NexusCommand.CancelAction -> ExecutionResult(
+                success = true,
+                title = "Cancelled",
+                detail = "Action cancelled."
+            )
+            is NexusCommand.ClarificationNeeded -> ExecutionResult(
+                success = false,
+                title = "Need more details",
+                detail = command.prompt
+            )
+            is NexusCommand.ConversationalReply -> ExecutionResult(
+                success = true,
+                title = "Nexus Assistant",
+                detail = command.message
+            )
             is NexusCommand.LegalBlocked -> ExecutionResult(
                 success = false,
                 title = "Task blocked for safety",
@@ -287,34 +325,95 @@ class NexusDeviceController(private val context: Context) {
         }
     }
 
-    private suspend fun executeCall(
+    fun getCachedAppNames(): List<String> = cachedApps.map { it.label }
+
+    fun getCachedContactNames(): List<String> = cachedContacts.map { it.first }.distinct()
+
+    fun detectInstalledMessagingPlatforms(): Map<SocialPlatform, String?> =
+        socialRouter.detectInstalledPlatforms()
+
+    fun executeSocialMessageDirect(
+        request: SocialMessageDispatchRequest,
+        permittedPackages: Set<String>
+    ): ExecutionResult {
+        val dispatchResult = socialRouter.dispatch(request, permittedPackages)
+        return ExecutionResult(
+            success = dispatchResult.success,
+            title = dispatchResult.title,
+            detail = dispatchResult.detail,
+            blockedPackageName = dispatchResult.blockedPackageName,
+            blockedAppLabel = dispatchResult.blockedAppLabel,
+            deliveryCapability = dispatchResult.capability
+        )
+    }
+
+    suspend fun findContactCandidates(
         contactQuery: String,
         encryptedAliases: List<DecryptedContactAlias>
-    ): ExecutionResult {
-        val resolvedPhone = resolvePhoneNumber(contactQuery, encryptedAliases)
-            ?: return ExecutionResult(
-                success = false,
-                title = "Contact \"$contactQuery\" not found",
-                detail = if (hasPermission(Manifest.permission.READ_CONTACTS)) {
-                    "Add \"$contactQuery\" to Contacts or save a quick-alias in Privacy."
-                } else {
-                    "Grant Contacts permission so Nexus can dial \"$contactQuery\"."
-                },
-                needsPermission = if (hasPermission(Manifest.permission.READ_CONTACTS)) null else Manifest.permission.READ_CONTACTS
-            )
+    ): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val clean = contactQuery.trim().lowercase()
+        if (clean.isEmpty()) return@withContext emptyList()
+        val normClean = normalizeContactMatch(clean)
 
-        val canCallDirectly = hasPermission(Manifest.permission.CALL_PHONE)
-        val action = if (canCallDirectly) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(action, Uri.parse("tel:${Uri.encode(resolvedPhone.second)}")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val digits = clean.replace(Regex("[^0-9+]"), "")
+        if (digits.length >= 7) {
+            return@withContext listOf(contactQuery to digits)
         }
 
+        // 1. Check encrypted aliases (exact first, then partial)
+        val exactAlias = encryptedAliases.filter {
+            it.alias.lowercase() == clean ||
+                it.targetName.lowercase() == clean ||
+                normalizeContactMatch(it.alias) == normClean ||
+                normalizeContactMatch(it.targetName) == normClean
+        }
+        if (exactAlias.isNotEmpty()) {
+            return@withContext exactAlias.map { it.targetName to it.phoneNumber }.distinctBy { it.second }
+        }
+
+        val partialAliases = encryptedAliases.filter {
+            it.alias.lowercase().contains(clean) ||
+                normalizeContactMatch(it.alias).contains(normClean) ||
+                it.targetName.lowercase().contains(clean)
+        }.map { it.targetName to it.phoneNumber }
+
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return@withContext partialAliases.distinctBy { it.second }
+        }
+
+        if (cachedContacts.isEmpty()) {
+            warmContactCache()
+        }
+
+        val exactMatches = cachedContacts.filter {
+            it.first.lowercase() == clean || normalizeContactMatch(it.first) == normClean
+        }
+        if (exactMatches.isNotEmpty()) {
+            return@withContext (partialAliases + exactMatches).distinctBy { normalizeNumber(it.second) }
+        }
+
+        val partialMatches = cachedContacts.filter {
+            val lower = it.first.lowercase()
+            val normName = normalizeContactMatch(it.first)
+            lower.contains(clean) || clean.contains(lower) ||
+                normName.contains(normClean) || normClean.contains(normName)
+        }
+
+        (partialAliases + partialMatches).distinctBy { normalizeNumber(it.second) }
+    }
+
+    fun executeDirectCall(contactName: String, phoneNumber: String): ExecutionResult {
+        val canCallDirectly = hasPermission(Manifest.permission.CALL_PHONE)
+        val action = if (canCallDirectly) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, Uri.parse("tel:${Uri.encode(phoneNumber)}")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         return runCatching {
             context.startActivity(intent)
             ExecutionResult(
                 success = true,
-                title = if (canCallDirectly) "Calling ${resolvedPhone.first}" else "Dialing ${resolvedPhone.first}",
-                detail = "Target: ${resolvedPhone.second}"
+                title = if (canCallDirectly) "Calling $contactName" else "Dialing $contactName",
+                detail = "Target: $phoneNumber"
             )
         }.getOrElse { err ->
             ExecutionResult(
@@ -325,6 +424,37 @@ class NexusDeviceController(private val context: Context) {
         }
     }
 
+    private suspend fun executeCall(
+        contactQuery: String,
+        encryptedAliases: List<DecryptedContactAlias>
+    ): ExecutionResult {
+        val candidates = findContactCandidates(contactQuery, encryptedAliases)
+        if (candidates.isEmpty()) {
+            return ExecutionResult(
+                success = false,
+                title = "Contact \"$contactQuery\" not found",
+                detail = if (hasPermission(Manifest.permission.READ_CONTACTS)) {
+                    "Add \"$contactQuery\" to Contacts or save a quick-alias in Privacy."
+                } else {
+                    "Grant Contacts permission so Nexus can dial \"$contactQuery\"."
+                },
+                needsPermission = if (hasPermission(Manifest.permission.READ_CONTACTS)) null else Manifest.permission.READ_CONTACTS
+            )
+        }
+
+        if (candidates.size > 1) {
+            return ExecutionResult(
+                success = false,
+                title = "Multiple contacts match \"$contactQuery\"",
+                detail = "Choose the exact contact to call safely.",
+                ambiguousContacts = candidates.take(4)
+            )
+        }
+
+        val resolvedPhone = candidates.first()
+        return executeDirectCall(resolvedPhone.first, resolvedPhone.second)
+    }
+
     private suspend fun executeMessaging(
         recipientQuery: String,
         messageBody: String,
@@ -332,78 +462,25 @@ class NexusDeviceController(private val context: Context) {
         encryptedAliases: List<DecryptedContactAlias>,
         permittedPackages: Set<String>
     ): ExecutionResult {
-        val targetPkg = when (platform) {
-            "telegram" -> "org.telegram.messenger"
-            "whatsapp" -> "com.whatsapp"
-            else -> null
-        }
-        val targetLabel = when (platform) {
-            "telegram" -> "Telegram"
-            "whatsapp" -> "WhatsApp"
-            else -> "SMS"
-        }
-
-        if (targetPkg != null && targetPkg !in permittedPackages) {
+        val socialPlatform = SocialPlatform.fromId(platform)
+        val candidates = findContactCandidates(recipientQuery, encryptedAliases)
+        if (candidates.size > 1) {
             return ExecutionResult(
                 success = false,
-                title = "Permission required for $targetLabel",
-                detail = "Grant permission to $targetLabel (green tick in Apps) before Nexus can message via it.",
-                blockedPackageName = targetPkg,
-                blockedAppLabel = targetLabel
+                title = "Multiple contacts match \"$recipientQuery\"",
+                detail = "Choose the exact contact before opening ${socialPlatform.displayName}.",
+                ambiguousContacts = candidates.take(4)
             )
         }
-
-        val resolved = resolvePhoneNumber(recipientQuery, encryptedAliases)
-        if (platform == "sms" && resolved != null) {
-            val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(resolved.second)}")).apply {
-                putExtra("sms_body", messageBody)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (runCatching { context.startActivity(smsIntent) }.isSuccess) {
-                return ExecutionResult(
-                    success = true,
-                    title = "SMS ready for ${resolved.first}",
-                    detail = "Pre-filled message: \"$messageBody\""
-                )
-            }
-        }
-
-        if (platform == "whatsapp" && resolved != null) {
-            val digitsOnly = resolved.second.replace(Regex("[^0-9+]"), "")
-            val encodedText = URLEncoder.encode(messageBody, "UTF-8")
-            val waUrl = "https://api.whatsapp.com/send?phone=$digitsOnly&text=$encodedText"
-            val waIntent = Intent(Intent.ACTION_VIEW, Uri.parse(waUrl)).apply {
-                setPackage("com.whatsapp")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (runCatching { context.startActivity(waIntent) }.isSuccess) {
-                return ExecutionResult(
-                    success = true,
-                    title = "WhatsApp ready for ${resolved.first}",
-                    detail = "Message: \"$messageBody\""
-                )
-            }
-        }
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, messageBody)
-            if (targetPkg != null) setPackage(targetPkg)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return if (runCatching { context.startActivity(shareIntent) }.isSuccess) {
-            ExecutionResult(
-                success = true,
-                title = "$targetLabel opened with message",
-                detail = "Select \"$recipientQuery\" to send \"$messageBody\"."
-            )
-        } else {
-            ExecutionResult(
-                success = false,
-                title = "$targetLabel unavailable",
-                detail = "$targetLabel is not installed on this device."
-            )
-        }
+        val resolved = candidates.firstOrNull()
+        val request = SocialMessageDispatchRequest(
+            platform = socialPlatform,
+            recipientName = resolved?.first ?: recipientQuery,
+            phoneOrHandle = resolved?.second,
+            messageBody = messageBody,
+            style = com.example.messaging.MessageOutputStyle.HINGLISH
+        )
+        return executeSocialMessageDirect(request, permittedPackages)
     }
 
     private fun executeSnapchatSelfie(
@@ -786,9 +863,20 @@ class NexusDeviceController(private val context: Context) {
             }
     }
 
+    private fun normalizeNumber(number: String): String {
+        val digits = number.replace(Regex("[^0-9]"), "")
+        return if (digits.length > 10) digits.takeLast(10) else digits
+    }
+
     private fun normalizeContactMatch(text: String): String {
         return text.trim().lowercase()
             .replace(Regex("\\b(jii|jee|ji)\\b"), "ji")
+            .replace("ph", "f")
+            .replace("w", "v")
+            .replace("sh", "s")
+            .replace("aa", "a")
+            .replace("ee", "i")
+            .replace("oo", "u")
             .replace(Regex("\\s+"), " ")
     }
 
