@@ -21,7 +21,9 @@ private val Context.nexusDataStore: DataStore<Preferences> by preferencesDataSto
 data class NexusSettings(
     val wakeWord: String = "Nexus",
     val ownerVoiceLockEnabled: Boolean = false,
-    val voiceMatchThreshold: Float = 0.74f,
+    val voiceMatchThreshold: Float = 0.76f,
+    val voiceLockStrictMode: Boolean = false,
+    val voiceLockConsentAccepted: Boolean = false,
     val batteryGuardEnabled: Boolean = true,
     val proximityWaveEnabled: Boolean = true,
     val wristFlickEnabled: Boolean = false,
@@ -29,7 +31,8 @@ data class NexusSettings(
     val backgroundServiceEnabled: Boolean = false,
     val speechLanguageCode: String = "AUTO",
     val ownerEditLockEnabled: Boolean = false,
-    val autoSendMessagesEnabled: Boolean = true
+    val autoSendMessagesEnabled: Boolean = true,
+    val whatsappMediaFolderUri: String = ""
 )
 
 data class DecryptedContactAlias(
@@ -51,18 +54,27 @@ data class DecryptedAuditEntry(
 data class OwnerVoiceProfile(
     val featureVector: FloatArray,
     val sampleCount: Int,
-    val updatedAtMillis: Long
+    val updatedAtMillis: Long,
+    val featureStdDevs: FloatArray? = null,
+    val calibratedThreshold: Float = 0.76f,
+    val embeddingVersion: Int = 2
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is OwnerVoiceProfile) return false
         return featureVector.contentEquals(other.featureVector) &&
+            featureStdDevs.contentEquals(other.featureStdDevs) &&
+            calibratedThreshold == other.calibratedThreshold &&
+            embeddingVersion == other.embeddingVersion &&
             sampleCount == other.sampleCount &&
             updatedAtMillis == other.updatedAtMillis
     }
 
     override fun hashCode(): Int {
         var result = featureVector.contentHashCode()
+        result = 31 * result + (featureStdDevs?.contentHashCode() ?: 0)
+        result = 31 * result + calibratedThreshold.hashCode()
+        result = 31 * result + embeddingVersion
         result = 31 * result + sampleCount
         result = 31 * result + updatedAtMillis.hashCode()
         return result
@@ -86,6 +98,9 @@ class NexusVaultRepository(
         val SPEECH_LANGUAGE = stringPreferencesKey("speech_language")
         val OWNER_EDIT_LOCK = booleanPreferencesKey("owner_edit_lock")
         val AUTO_SEND_MESSAGES = booleanPreferencesKey("auto_send_messages")
+        val WHATSAPP_MEDIA_FOLDER_URI = stringPreferencesKey("whatsapp_media_folder_uri")
+        val VOICELOCK_STRICT_MODE = booleanPreferencesKey("voicelock_strict_mode")
+        val VOICELOCK_CONSENT = booleanPreferencesKey("voicelock_consent_accepted")
         val PERMITTED_APPS_ENC = stringPreferencesKey("permitted_apps_encrypted")
     }
 
@@ -104,7 +119,9 @@ class NexusVaultRepository(
         NexusSettings(
             wakeWord = prefs[Keys.WAKE_WORD]?.takeIf { it.isNotBlank() } ?: "Nexus",
             ownerVoiceLockEnabled = prefs[Keys.OWNER_LOCK] ?: false,
-            voiceMatchThreshold = prefs[Keys.MATCH_THRESHOLD] ?: 0.74f,
+            voiceMatchThreshold = (prefs[Keys.MATCH_THRESHOLD] ?: 0.76f).coerceIn(0.72f, 0.92f),
+            voiceLockStrictMode = prefs[Keys.VOICELOCK_STRICT_MODE] ?: false,
+            voiceLockConsentAccepted = prefs[Keys.VOICELOCK_CONSENT] ?: false,
             batteryGuardEnabled = prefs[Keys.BATTERY_GUARD] ?: true,
             proximityWaveEnabled = prefs[Keys.PROXIMITY_WAVE] ?: true,
             wristFlickEnabled = prefs[Keys.WRIST_FLICK] ?: false,
@@ -112,7 +129,8 @@ class NexusVaultRepository(
             backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: false,
             speechLanguageCode = prefs[Keys.SPEECH_LANGUAGE] ?: "AUTO",
             ownerEditLockEnabled = prefs[Keys.OWNER_EDIT_LOCK] ?: false,
-            autoSendMessagesEnabled = prefs[Keys.AUTO_SEND_MESSAGES] ?: true
+            autoSendMessagesEnabled = prefs[Keys.AUTO_SEND_MESSAGES] ?: true,
+            whatsappMediaFolderUri = prefs[Keys.WHATSAPP_MEDIA_FOLDER_URI].orEmpty()
         )
     }
 
@@ -156,8 +174,16 @@ class NexusVaultRepository(
         return dao.getOwnerProfile()?.let { decryptVoiceProfile(it) }
     }
 
-    suspend fun saveOwnerVoiceProfile(vector: FloatArray, sampleCount: Int) {
-        val serialized = vector.joinToString(",")
+    suspend fun saveOwnerVoiceProfile(
+        vector: FloatArray,
+        sampleCount: Int,
+        stdDevs: FloatArray? = null,
+        calibratedThreshold: Float = 0.76f
+    ) {
+        val vecBlob = vector.joinToString(",")
+        val stdBlob = stdDevs?.joinToString(",").orEmpty()
+        val safeThresh = calibratedThreshold.coerceIn(0.72f, 0.92f)
+        val serialized = "VL2|$safeThresh|$vecBlob|$stdBlob"
         val encrypted = crypto.encrypt(serialized)
         dao.saveOwnerProfile(
             VoiceProfileEntity(
@@ -167,6 +193,7 @@ class NexusVaultRepository(
                 updatedAtMillis = System.currentTimeMillis()
             )
         )
+        updateVoiceMatchThreshold(safeThresh)
     }
 
     suspend fun deleteOwnerVoiceProfile() {
@@ -229,7 +256,19 @@ class NexusVaultRepository(
     }
 
     suspend fun updateVoiceMatchThreshold(threshold: Float) {
-        context.nexusDataStore.edit { it[Keys.MATCH_THRESHOLD] = threshold.coerceIn(0.55f, 0.92f) }
+        context.nexusDataStore.edit { it[Keys.MATCH_THRESHOLD] = threshold.coerceIn(0.72f, 0.92f) }
+    }
+
+    suspend fun updateVoiceLockStrictMode(strict: Boolean) {
+        context.nexusDataStore.edit { prefs ->
+            prefs[Keys.VOICELOCK_STRICT_MODE] = strict
+            val current = prefs[Keys.MATCH_THRESHOLD] ?: 0.76f
+            prefs[Keys.MATCH_THRESHOLD] = if (strict) maxOf(current, 0.84f) else current.coerceIn(0.76f, 0.92f)
+        }
+    }
+
+    suspend fun updateVoiceLockConsent(accepted: Boolean) {
+        context.nexusDataStore.edit { it[Keys.VOICELOCK_CONSENT] = accepted }
     }
 
     suspend fun updateBatteryGuard(enabled: Boolean) {
@@ -264,6 +303,10 @@ class NexusVaultRepository(
         context.nexusDataStore.edit { it[Keys.AUTO_SEND_MESSAGES] = enabled }
     }
 
+    suspend fun updateWhatsappMediaFolderUri(uriString: String) {
+        context.nexusDataStore.edit { it[Keys.WHATSAPP_MEDIA_FOLDER_URI] = uriString }
+    }
+
     suspend fun togglePermittedApp(packageName: String) {
         context.nexusDataStore.edit { prefs ->
             val current = prefs[Keys.PERMITTED_APPS_ENC]?.let { blob ->
@@ -286,9 +329,39 @@ class NexusVaultRepository(
     private fun decryptVoiceProfile(entity: VoiceProfileEntity): OwnerVoiceProfile? {
         return runCatching {
             val raw = crypto.decrypt(entity.encryptedVectorBlob)
-            val floats = raw.split(",").mapNotNull { it.toFloatOrNull() }.toFloatArray()
-            if (floats.isEmpty()) null
-            else OwnerVoiceProfile(floats, entity.sampleCount, entity.updatedAtMillis)
+            if (raw.startsWith("VL2|")) {
+                val parts = raw.split("|")
+                val threshold = parts.getOrNull(1)?.toFloatOrNull()?.coerceIn(0.72f, 0.92f) ?: 0.76f
+                val vec = parts.getOrNull(2).orEmpty()
+                    .split(",")
+                    .mapNotNull { it.toFloatOrNull() }
+                    .toFloatArray()
+                val std = parts.getOrNull(3).orEmpty()
+                    .split(",")
+                    .mapNotNull { it.toFloatOrNull() }
+                    .toFloatArray()
+                    .takeIf { it.size == vec.size }
+                if (vec.isEmpty()) null
+                else OwnerVoiceProfile(
+                    featureVector = vec,
+                    sampleCount = entity.sampleCount,
+                    updatedAtMillis = entity.updatedAtMillis,
+                    featureStdDevs = std,
+                    calibratedThreshold = threshold,
+                    embeddingVersion = 2
+                )
+            } else {
+                val floats = raw.split(",").mapNotNull { it.toFloatOrNull() }.toFloatArray()
+                if (floats.isEmpty()) null
+                else OwnerVoiceProfile(
+                    featureVector = floats,
+                    sampleCount = entity.sampleCount,
+                    updatedAtMillis = entity.updatedAtMillis,
+                    featureStdDevs = null,
+                    calibratedThreshold = 0.76f,
+                    embeddingVersion = 1
+                )
+            }
         }.getOrNull()
     }
 }

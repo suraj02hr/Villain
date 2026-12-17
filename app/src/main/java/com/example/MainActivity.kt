@@ -6,9 +6,12 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
@@ -16,8 +19,10 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -97,6 +102,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ai.configureAppCheck
+import com.example.messaging.WhatsAppMediaType
 import com.example.service.NexusAssistantService
 import com.example.ui.NexusViewModel
 import com.example.ui.screens.AgentHomeScreen
@@ -201,9 +207,22 @@ fun NexusRootApp(viewModel: NexusViewModel) {
     val batteryPercent by viewModel.batteryPercent.collectAsStateWithLifecycle()
     val torchOn by viewModel.torchOn.collectAsStateWithLifecycle()
     val isEditSessionUnlocked by viewModel.isEditSessionUnlocked.collectAsStateWithLifecycle()
+    val whatsappMediaState by viewModel.whatsappMediaState.collectAsStateWithLifecycle()
+    val contactAliases by viewModel.contactAliases.collectAsStateWithLifecycle()
+    val contextDashboard by viewModel.contextDashboard.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val openAccessibilitySettings: () -> Unit = {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }
+    }
     var deviceScreenLockAvailable by remember { mutableStateOf(viewModel.isDeviceScreenLockSet()) }
     var pendingOwnerEditAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingStepUpApprovalAction by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -228,6 +247,53 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         }
     }
 
+    val stepUpCredentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingStepUpApprovalAction
+        pendingStepUpApprovalAction = null
+        callback?.invoke(result.resultCode == Activity.RESULT_OK)
+    }
+
+    val launchDeviceStepUpAuth: (String, String, (Boolean) -> Unit) -> Unit = { title, subtitle, onResult ->
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isDeviceSecure != true) {
+            onResult(true)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val executor = ContextCompat.getMainExecutor(context)
+            val prompt = BiometricPrompt.Builder(context)
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
+                .build()
+            prompt.authenticate(
+                CancellationSignal(),
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                        onResult(true)
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        onResult(false)
+                    }
+                }
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val confirmIntent = km.createConfirmDeviceCredentialIntent(title, subtitle)
+            if (confirmIntent != null) {
+                pendingStepUpApprovalAction = onResult
+                stepUpCredentialLauncher.launch(confirmIntent)
+            } else {
+                onResult(true)
+            }
+        }
+    }
+
     val requireOwnerEdit: (() -> Unit) -> Unit = { action ->
         val needsGate = settings.ownerEditLockEnabled &&
             !isEditSessionUnlocked &&
@@ -248,6 +314,19 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                 viewModel.unlockEditSession()
                 action()
             }
+        }
+    }
+
+    val requireSecurityAuth: (String, () -> Unit) -> Unit = { reason, action ->
+        if (viewModel.isDeviceScreenLockSet()) {
+            launchDeviceStepUpAuth("Nexus Security Check", reason) { approved ->
+                if (approved) {
+                    viewModel.unlockEditSession()
+                    action()
+                }
+            }
+        } else {
+            requireOwnerEdit(action)
         }
     }
 
@@ -309,6 +388,26 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         viewModel.refreshSystemSnapshot()
     }
 
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        viewModel.onMediaPickedFromPicker(uri)
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        viewModel.onWhatsAppFolderLinked(uri)
+    }
+
     LaunchedEffect(Unit) {
         viewModel.refreshSystemSnapshot()
     }
@@ -319,14 +418,39 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         }
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.photoPickerEvents.collect { mediaType ->
+            val type = when (mediaType) {
+                WhatsAppMediaType.PHOTO -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                WhatsAppMediaType.VIDEO -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                WhatsAppMediaType.ANY -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+            }
+            runCatching { photoPickerLauncher.launch(PickVisualMediaRequest(type)) }
+        }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.folderPickerEvents.collect {
+            runCatching { folderPickerLauncher.launch(null) }
+        }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.deviceStepUpEvents.collect { req ->
+            launchDeviceStepUpAuth(
+                "Confirm Sensitive Voice Action",
+                req.rawText
+            ) { approved ->
+                viewModel.completeStepUpAuth(approved)
+            }
+        }
+    }
+
     val triggerVoiceAgent: () -> Unit = {
-        val voiceLocked = settings.ownerVoiceLockEnabled &&
-            ownerProfile != null &&
-            !speakerAuth.isSessionUnlocked
-        when {
-            !permissions.micGranted -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            voiceLocked -> viewModel.verifyOwnerVoiceNow()
-            else -> viewModel.toggleListening()
+        if (!permissions.micGranted) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            viewModel.toggleListening()
         }
     }
 
@@ -372,9 +496,11 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                         AlwaysOnVoiceDock(
                             agentName = settings.wakeWord,
                             isListening = speechState.isListening || speakerAuth.isVerifying,
+                            isMicLive = speechState.isMicHardwareActive,
                             isSpeaking = isSpeaking,
                             phase = speechState.phase,
                             isAgentActive = permissions.backgroundServiceActive || speechState.isListening,
+                            voiceLockArmed = settings.ownerVoiceLockEnabled && ownerProfile != null,
                             partialText = speechState.partialText,
                             errorMessage = speechState.errorMessage,
                             onMicClick = triggerVoiceAgent,
@@ -541,7 +667,19 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                                         viewModel.toggleBackgroundService(true)
                                     }
                                 }
-                            }
+                            },
+                            whatsappMediaState = whatsappMediaState,
+                            onPickMedia = { viewModel.requestMediaPicker(WhatsAppMediaType.ANY) },
+                            onLinkWhatsAppFolder = { viewModel.requestWhatsAppFolderLink() },
+                            onSelectMediaCandidate = viewModel::selectMediaCandidate,
+                            onSaveActiveMediaToGallery = viewModel::saveActiveMediaToGallery,
+                            onOpenActiveMediaInGallery = viewModel::openActiveMediaInGallery,
+                            onShareActiveMediaOnWhatsApp = { viewModel.shareActiveMediaOnWhatsApp(null) },
+                            onOpenSuggestedChatMedia = viewModel::openSuggestedChatMedia,
+                            onClearActiveMedia = viewModel::clearActiveWhatsAppMedia,
+                            onOpenAccessibilitySettings = openAccessibilitySettings,
+                            contextDashboard = contextDashboard,
+                            onClearContext = viewModel::clearConversationContext
                         )
                     }
 
@@ -575,15 +713,39 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             deviceScreenLockAvailable = deviceScreenLockAvailable,
                             onRunSelfTest = viewModel::runSecuritySelfTest,
                             onRecordEnrollmentSample = {
-                                requireOwnerEdit { viewModel.recordEnrollmentSample() }
+                                if (ownerProfile != null && enrollmentState.stepIndex == 0) {
+                                    requireSecurityAuth("Authenticate to re-enroll your VoiceLock profile") {
+                                        viewModel.recordEnrollmentSample()
+                                    }
+                                } else {
+                                    requireOwnerEdit { viewModel.recordEnrollmentSample() }
+                                }
                             },
                             onVerifyOwnerNow = viewModel::verifyOwnerVoiceNow,
                             onDeleteVoiceprint = {
-                                requireOwnerEdit { viewModel.deleteOwnerVoiceprint() }
+                                requireSecurityAuth("Authenticate to remove your VoiceLock profile") {
+                                    viewModel.deleteOwnerVoiceprint()
+                                }
                             },
                             onSetOwnerLock = { enable ->
-                                requireOwnerEdit { viewModel.setOwnerVoiceLock(enable) }
+                                if (!enable) {
+                                    requireSecurityAuth("Authenticate to disable VoiceLock protection") {
+                                        viewModel.setOwnerVoiceLock(false)
+                                    }
+                                } else {
+                                    requireOwnerEdit { viewModel.setOwnerVoiceLock(true) }
+                                }
                             },
+                            onSetVoiceLockStrictMode = { strict ->
+                                if (!strict) {
+                                    requireSecurityAuth("Authenticate to switch VoiceLock from Strict to Balanced") {
+                                        viewModel.setVoiceLockStrictMode(false)
+                                    }
+                                } else {
+                                    requireOwnerEdit { viewModel.setVoiceLockStrictMode(true) }
+                                }
+                            },
+                            onSetVoiceLockConsent = viewModel::setVoiceLockConsent,
                             onSetOwnerEditLock = { enable ->
                                 if (enable) {
                                     viewModel.setOwnerEditLock(true)
@@ -597,11 +759,21 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                                 requireOwnerEdit { viewModel.updateWakeWord(word) }
                             },
                             onWipeAllVault = {
-                                requireOwnerEdit { viewModel.wipeAllVaultData() }
+                                requireSecurityAuth("Authenticate to wipe all VoiceLock & encrypted vault data") {
+                                    viewModel.wipeAllVaultData()
+                                }
                             },
                             onRequestMicPermission = {
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
+                            },
+                            contactAliases = contactAliases,
+                            onSaveContactAlias = { alias, targetName, phoneOrHandle ->
+                                requireOwnerEdit { viewModel.saveContactAlias(alias, targetName, phoneOrHandle) }
+                            },
+                            onDeleteContactAlias = { id ->
+                                requireOwnerEdit { viewModel.deleteContactAlias(id) }
+                            },
+                            onOpenAccessibilitySettings = openAccessibilitySettings
                         )
                     }
                 }
@@ -610,9 +782,11 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                     AlwaysOnVoiceDock(
                         agentName = settings.wakeWord,
                         isListening = speechState.isListening || speakerAuth.isVerifying,
+                        isMicLive = speechState.isMicHardwareActive,
                         isSpeaking = isSpeaking,
                         phase = speechState.phase,
                         isAgentActive = permissions.backgroundServiceActive || speechState.isListening,
+                        voiceLockArmed = settings.ownerVoiceLockEnabled && ownerProfile != null,
                         partialText = speechState.partialText,
                         errorMessage = speechState.errorMessage,
                         onMicClick = triggerVoiceAgent,
@@ -631,9 +805,11 @@ fun NexusRootApp(viewModel: NexusViewModel) {
 private fun AlwaysOnVoiceDock(
     agentName: String,
     isListening: Boolean,
+    isMicLive: Boolean,
     isSpeaking: Boolean,
     phase: VoicePipelinePhase,
     isAgentActive: Boolean,
+    voiceLockArmed: Boolean,
     partialText: String,
     errorMessage: String?,
     onMicClick: () -> Unit,
@@ -650,6 +826,9 @@ private fun AlwaysOnVoiceDock(
         ),
         label = "dock_pulse_scale"
     )
+    val inPipeline = phase == VoicePipelinePhase.VERIFYING_SPEAKER ||
+        phase == VoicePipelinePhase.UNDERSTANDING ||
+        phase == VoicePipelinePhase.EXECUTING
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
@@ -686,7 +865,7 @@ private fun AlwaysOnVoiceDock(
                         .clip(CircleShape)
                         .background(
                             Brush.linearGradient(
-                                colors = if (isListening) listOf(
+                                colors = if (isListening || isMicLive) listOf(
                                     MaterialTheme.colorScheme.primary,
                                     MaterialTheme.colorScheme.secondary
                                 ) else listOf(
@@ -697,7 +876,7 @@ private fun AlwaysOnVoiceDock(
                         )
                 ) {
                     Icon(
-                        imageVector = if (isListening) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
+                        imageVector = if (isListening || isMicLive) Icons.Rounded.GraphicEq else Icons.Rounded.Mic,
                         contentDescription = "Activate $agentName voice mic",
                         tint = MaterialTheme.colorScheme.background,
                         modifier = Modifier.size(24.dp)
@@ -708,25 +887,31 @@ private fun AlwaysOnVoiceDock(
                     Text(
                         text = when {
                             isListening && partialText.isNotBlank() -> "\"$partialText\""
-                            isListening -> "Listening... Speak your command"
-                            phase == VoicePipelinePhase.PROCESSING -> "Thinking & matching intent..."
-                            phase == VoicePipelinePhase.AWAITING_CONFIRMATION -> "Tap Confirm or say Yes / Haan"
+                            isListening -> "Mic Live • Listening..."
+                            phase == VoicePipelinePhase.VERIFYING_SPEAKER -> "Verifying speaker & liveness..."
+                            phase == VoicePipelinePhase.UNDERSTANDING -> "Understanding command..."
+                            phase == VoicePipelinePhase.EXECUTING -> "Executing securely..."
+                            phase == VoicePipelinePhase.AWAITING_CONFIRMATION -> "Confirm or Verify Phone Lock"
                             isSpeaking -> "Speaking... Tap mic to interrupt"
                             errorMessage != null -> errorMessage
                             else -> "Tap Mic • Talk to $agentName"
                         },
                         style = MaterialTheme.typography.titleSmall,
                         color = when {
-                            isListening || phase == VoicePipelinePhase.PROCESSING -> MaterialTheme.colorScheme.primary
-                            errorMessage != null -> MaterialTheme.colorScheme.error
+                            isListening || inPipeline -> MaterialTheme.colorScheme.primary
+                            errorMessage != null || phase == VoicePipelinePhase.REJECTED -> MaterialTheme.colorScheme.error
                             else -> MaterialTheme.colorScheme.onSurface
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isAgentActive) "Agent active • Hindi & Indian English ready"
-                        else "Opens mic & activates agent anywhere",
+                        text = when {
+                            voiceLockArmed && isAgentActive -> "VoiceLock Armed • Foreground Guard Active"
+                            voiceLockArmed -> "VoiceLock Armed • Parallel Anti-Spoof Ready"
+                            isAgentActive -> "Agent active • Hindi & Indian English ready"
+                            else -> "Opens mic & activates agent anywhere"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -736,7 +921,8 @@ private fun AlwaysOnVoiceDock(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Surface(
-                color = if (isListening || isAgentActive || isSpeaking) GoldContainer
+                color = if (isListening || isMicLive) MaterialTheme.colorScheme.errorContainer
+                else if (isAgentActive || isSpeaking || inPipeline) GoldContainer
                 else MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(16.dp)
             ) {
@@ -745,23 +931,26 @@ private fun AlwaysOnVoiceDock(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Bolt,
+                        imageVector = if (isListening || isMicLive) Icons.Rounded.Mic else Icons.Rounded.Bolt,
                         contentDescription = null,
-                        tint = if (isListening || isAgentActive || isSpeaking) ChampagneGold
+                        tint = if (isListening || isMicLive) MaterialTheme.colorScheme.error
+                        else if (isAgentActive || isSpeaking || inPipeline) ChampagneGold
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(13.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = when {
-                            isListening -> "LIVE"
-                            phase == VoicePipelinePhase.PROCESSING -> "THINK"
+                            isListening || isMicLive -> "MIC LIVE"
+                            inPipeline -> phase.badgeLabel
                             isSpeaking -> "VOICE"
+                            voiceLockArmed -> "LOCKED"
                             isAgentActive -> "ACTIVE"
                             else -> "READY"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isListening || isAgentActive || isSpeaking) ChampagneGold
+                        color = if (isListening || isMicLive) MaterialTheme.colorScheme.error
+                        else if (isAgentActive || isSpeaking || inPipeline || voiceLockArmed) ChampagneGold
                         else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }

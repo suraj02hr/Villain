@@ -41,8 +41,18 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 data class ConversationContextSnapshot(
     val lastContactName: String? = null,
     val lastAppName: String? = null,
+    val lastInstagramContext: String? = null,
     val lastQuery: String? = null,
-    val lastReply: String? = null
+    val lastReply: String? = null,
+    val currentScreenSection: String? = null,
+    val selectedEntity: String? = null,
+    val activeTask: String? = null,
+    val lastIntent: String? = null,
+    val lastCommandText: String? = null,
+    val lastActionType: String? = null,
+    val availableUiActions: Set<String> = emptySet(),
+    val lastUpdatedTimestampMs: Long = 0L,
+    val voiceLockSessionId: String? = null
 )
 
 data class AiIntentInterpretation(
@@ -52,7 +62,9 @@ data class AiIntentInterpretation(
     val platform: String?,
     val confidence: Double,
     val spokenReply: String,
-    val needsConfirmation: Boolean
+    val needsConfirmation: Boolean,
+    val action: String? = null,
+    val resolvedFromContext: Boolean = false
 )
 
 sealed interface AiInterpretationOutcome {
@@ -96,6 +108,10 @@ class FirebaseAiIntentRepository : AiRepository {
                 values = listOf(
                     "CALL_CONTACT",
                     "SEND_MESSAGE",
+                    "WHATSAPP_STATUS",
+                    "WHATSAPP_MEDIA",
+                    "INSTAGRAM_CONTROL",
+                    "CONTEXTUAL_ACTION",
                     "GOOGLE_SEARCH",
                     "YOUTUBE_SEARCH",
                     "OPEN_APP",
@@ -111,15 +127,15 @@ class FirebaseAiIntentRepository : AiRepository {
                 description = "Resolved assistant action intent"
             ),
             "target" to Schema.string(
-                description = "Contact name, app name, search query, destination, or alarm/timer spec",
+                description = "Contact name, app name, search query, destination, date hint, or alarm/timer spec",
                 nullable = true
             ),
             "messageBody" to Schema.string(
-                description = "Text message body or structured alarm metadata (e.g., 06:30 or 300s)",
+                description = "Text message body, emoji reaction, date hint, or structured alarm metadata",
                 nullable = true
             ),
             "platform" to Schema.string(
-                description = "whatsapp, instagram, snapchat, telegram, messenger, sms, flashlight, wifi, mobile_data, bluetooth, volume_up, volume_down, mute, unmute, timer, alarm, selfie, photo, play_pause, next, previous",
+                description = "whatsapp, instagram, snapchat, telegram, messenger, sms, status_open, status_contact, status_like, status_react, status_next, status_previous, media_find_photo, media_find_video, media_save_gallery, media_open_gallery, media_chat, media_share_whatsapp, flashlight, wifi, mobile_data, bluetooth, brightness_up, brightness_down, volume_up, volume_down, mute, unmute, timer, alarm, selfie, photo, play_pause, next, previous, OR ContextualActionType (OPEN_CHAT, OPEN_FIRST_RESULT, FIND_ANOTHER_RESULT, OPEN_LATEST_POST, LIKE_CURRENT, SCROLL_NEXT, SCROLL_PREVIOUS, TOGGLE_CURRENT_SETTING, NAVIGATE_BACK, REPEAT_LAST_TASK)",
                 nullable = true
             ),
             "confidence" to Schema.double(
@@ -130,17 +146,23 @@ class FirebaseAiIntentRepository : AiRepository {
             ),
             "needsConfirmation" to Schema.boolean(
                 description = "True when executing sensitive external communication or ambiguous action"
+            ),
+            "resolvedFromContext" to Schema.boolean(
+                description = "True if pronouns or missing nouns were resolved from conversation or screen context"
             )
         ),
-        optionalProperties = listOf("target", "messageBody", "platform")
+        optionalProperties = listOf("target", "messageBody", "platform", "resolvedFromContext")
     )
 
     private val systemPrompt = content {
         text(
-            "You are Nexus, an ultra-fast bilingual (Hindi, Hinglish, and Indian English) Android device assistant. " +
+            "You are Nexus, an ultra-fast bilingual (Hindi, Hinglish, and Indian English) context-aware Android assistant. " +
                 "Interpret the user's voice command accurately into a single structured intent JSON. " +
-                "Resolve pronouns like 'him', 'her', 'unhe', 'unka', or 'it' using conversation context when clear. " +
-                "If speech is ambiguous or missing critical parameters (like who to call or message), set intent='CLARIFY' and ask briefly in spokenReply. " +
+                "Resolve references like 'this', 'that', 'it', 'him', 'her', 'next', 'previous', 'again', 'go back', 'unhe', 'isko', 'iski' ONLY when the provided context matches reliably; otherwise set intent='CLARIFY' and ask briefly. " +
+                "For multi-step follow-ups on screen (open chat, open first result, find another website, find latest post, like this, toggle current setting, repeat last task), use intent='CONTEXTUAL_ACTION' with platform set to the ContextualActionType name and target set to the resolved entity if needed. " +
+                "For WhatsApp Status requests, use intent='WHATSAPP_STATUS' with platform in {status_open, status_contact, status_like, status_react, status_next, status_previous}, target=contact name if any, messageBody=emoji if reacting. " +
+                "For WhatsApp Photo/Video requests, use intent='WHATSAPP_MEDIA' with platform in {media_find_photo, media_find_video, media_save_gallery, media_open_gallery, media_chat, media_share_whatsapp}, target=contact name if any, messageBody=date hint if any. " +
+                "For Instagram control requests (Reels, Posts, Explore/Search, Open DM Chat, Saved Reels/Posts, Archive, Follow/Unfollow), use intent='INSTAGRAM_CONTROL' with platform=action enum name and target=username/nickname/search query if any. " +
                 "Keep spokenReply under 20 words, matching the user's language (Hindi/Devanagari for Hindi, natural English for English). " +
                 "Never approve illegal or harmful actions (use intent='BLOCKED')."
         )
@@ -229,14 +251,26 @@ class FirebaseAiIntentRepository : AiRepository {
             if (alternatives.size > 1) {
                 append("ASR alternatives: ").append(alternatives.take(3).joinToString(" | ")).append("\n")
             }
+            if (!contextSnapshot.lastAppName.isNullOrBlank()) {
+                append("Current app: ").append(contextSnapshot.lastAppName).append("\n")
+            }
+            if (!contextSnapshot.currentScreenSection.isNullOrBlank()) {
+                append("Current section: ").append(contextSnapshot.currentScreenSection).append("\n")
+            }
+            if (!contextSnapshot.selectedEntity.isNullOrBlank()) {
+                append("Selected entity: ").append(contextSnapshot.selectedEntity).append("\n")
+            }
+            if (!contextSnapshot.activeTask.isNullOrBlank()) {
+                append("Active task: ").append(contextSnapshot.activeTask).append("\n")
+            }
             if (!contextSnapshot.lastContactName.isNullOrBlank()) {
                 append("Recent contact: ").append(contextSnapshot.lastContactName).append("\n")
             }
-            if (!contextSnapshot.lastAppName.isNullOrBlank()) {
-                append("Recent app: ").append(contextSnapshot.lastAppName).append("\n")
-            }
             if (!contextSnapshot.lastQuery.isNullOrBlank()) {
                 append("Recent search/topic: ").append(contextSnapshot.lastQuery).append("\n")
+            }
+            if (contextSnapshot.availableUiActions.isNotEmpty()) {
+                append("Available screen actions: ").append(contextSnapshot.availableUiActions.joinToString(", ")).append("\n")
             }
             if (sampleContactNames.isNotEmpty()) {
                 append("Known contacts: ").append(sampleContactNames.take(16).joinToString(", ")).append("\n")
@@ -270,7 +304,8 @@ class FirebaseAiIntentRepository : AiRepository {
                 platform = obj.optString("platform").takeIf { it.isNotBlank() && it != "null" },
                 confidence = obj.optDouble("confidence", 0.75).coerceIn(0.0, 1.0),
                 spokenReply = obj.optString("spokenReply", "Done."),
-                needsConfirmation = obj.optBoolean("needsConfirmation", false)
+                needsConfirmation = obj.optBoolean("needsConfirmation", false),
+                resolvedFromContext = obj.optBoolean("resolvedFromContext", false)
             )
             AiInterpretationOutcome.Success(parsed, System.currentTimeMillis() - started)
         } catch (e: TimeoutCancellationException) {

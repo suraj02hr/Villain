@@ -104,3 +104,37 @@ enum class MessageFollowUpAction {
     SEND_IT,
     CANCEL
 }
+
+enum class WhatsAppStatusAction(val label: String) {
+    OPEN_UPDATES("Open WhatsApp Updates"),
+    OPEN_CONTACT_STATUS("Open Contact Status"),
+    LIKE_STATUS("Like Status"),
+    REACT_STATUS("React to Status"),
+    NEXT_STATUS("Next Status"),
+    PREVIOUS_STATUS("Previous Status")
+}
+
+enum class WhatsAppMediaAction(val label: String) {
+    FIND_AND_OPEN("Find & Open Media"),
+    DOWNLOAD_TO_GALLERY("Save to Gallery"),
+    OPEN_IN_GALLERY("Open in Gallery"),
+    OPEN_CHAT_MEDIA("Open WhatsApp Chat Media"),
+    SHARE_VIA_WHATSAPP("Share via WhatsApp")
+}
+
+enum class WhatsAppMediaType(val label: String) {
+    PHOTO("Photo"),
+    VIDEO("Video"),
+    ANY("Photo or Video")
+}
+
+data class WhatsAppMediaCandidate(
+    val uriString: String,
+    val displayName: String,
+    val mimeType: String,
+    val mediaType: WhatsAppMediaType,
+    val timestampMillis: Long,
+    val sizeBytes: Long,
+    val sourceLabel: String
+)
+

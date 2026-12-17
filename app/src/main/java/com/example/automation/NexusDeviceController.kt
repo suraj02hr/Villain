@@ -24,11 +24,19 @@ import android.view.KeyEvent
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
+import com.example.accessibility.NexusAccessibilityService
+import com.example.context.ContextualActionType
 import com.example.data.DecryptedContactAlias
+import com.example.instagram.InstagramAction
+import com.example.instagram.InstagramContextType
+import com.example.instagram.InstagramTargetResolver
+import com.example.instagram.NexusInstagramManager
 import com.example.messaging.DeliveryCapability
 import com.example.messaging.SocialMessageDispatchRequest
 import com.example.messaging.SocialMessagingRouter
 import com.example.messaging.SocialPlatform
+import com.example.messaging.WhatsAppMediaAction
+import com.example.messaging.WhatsAppStatusAndMediaManager
 import com.example.voice.DesiredToggleState
 import com.example.voice.NexusCommand
 import com.example.voice.SystemControlTarget
@@ -50,7 +58,8 @@ data class ExecutionResult(
     val blockedPackageName: String? = null,
     val blockedAppLabel: String? = null,
     val ambiguousContacts: List<Pair<String, String>> = emptyList(),
-    val deliveryCapability: DeliveryCapability? = null
+    val deliveryCapability: DeliveryCapability? = null,
+    val needsAccessibilitySetup: Boolean = false
 )
 
 /**
@@ -60,6 +69,8 @@ data class ExecutionResult(
 class NexusDeviceController(private val context: Context) {
 
     val socialRouter = SocialMessagingRouter(context)
+    val whatsappMediaManager = WhatsAppStatusAndMediaManager(context)
+    val instagramManager = NexusInstagramManager(context)
 
     private var torchEnabledState = false
 
@@ -200,6 +211,26 @@ class NexusDeviceController(private val context: Context) {
                 encryptedAliases = encryptedAliases,
                 permittedPackages = permittedPackages
             )
+            is NexusCommand.WhatsAppStatusControl -> executeWhatsAppStatusControl(
+                command = command,
+                encryptedAliases = encryptedAliases,
+                permittedPackages = permittedPackages
+            )
+            is NexusCommand.WhatsAppMediaCommand -> executeWhatsAppMediaFallback(
+                command = command,
+                encryptedAliases = encryptedAliases,
+                permittedPackages = permittedPackages
+            )
+            is NexusCommand.InstagramControl -> executeInstagramControl(
+                command = command,
+                encryptedAliases = encryptedAliases,
+                permittedPackages = permittedPackages
+            ).first
+            is NexusCommand.ContextualAction -> executeContextualAction(
+                command = command,
+                encryptedAliases = encryptedAliases,
+                permittedPackages = permittedPackages
+            )
             is NexusCommand.SnapchatSelfieFilter -> executeSnapchatSelfie(command.filterStyle, permittedPackages)
             is NexusCommand.SystemControl -> executeSystemControl(command.target, command.state)
             is NexusCommand.OpenApp -> launchAppByQuery(command.appQuery, permittedPackages)
@@ -242,6 +273,11 @@ class NexusDeviceController(private val context: Context) {
                 success = true,
                 title = "Nexus Assistant",
                 detail = command.message
+            )
+            is NexusCommand.SensitiveActionRequest -> ExecutionResult(
+                success = true,
+                title = "Security check verified",
+                detail = "${command.summary} Complete sensitive changes inside the Privacy tab or payment app."
             )
             is NexusCommand.LegalBlocked -> ExecutionResult(
                 success = false,
@@ -328,6 +364,36 @@ class NexusDeviceController(private val context: Context) {
     fun getCachedAppNames(): List<String> = cachedApps.map { it.label }
 
     fun getCachedContactNames(): List<String> = cachedContacts.map { it.first }.distinct()
+
+    fun getCachedContactPairs(): List<Pair<String, String>> = cachedContacts
+
+    suspend fun executeInstagramControl(
+        command: NexusCommand.InstagramControl,
+        encryptedAliases: List<DecryptedContactAlias>,
+        permittedPackages: Set<String>
+    ): Pair<ExecutionResult, InstagramContextType?> {
+        if (hasPermission(Manifest.permission.READ_CONTACTS) && cachedContacts.isEmpty()) {
+            warmContactCache()
+        }
+        val outcome = instagramManager.executeAction(
+            action = command.action,
+            targetQuery = command.targetQuery,
+            permittedPackages = permittedPackages,
+            encryptedAliases = encryptedAliases,
+            phoneContacts = cachedContacts,
+            allowSensitiveRead = true
+        )
+        val exec = ExecutionResult(
+            success = outcome.success,
+            title = outcome.title,
+            detail = outcome.detail,
+            blockedPackageName = outcome.blockedPackageName,
+            blockedAppLabel = outcome.blockedAppLabel,
+            ambiguousContacts = outcome.ambiguousCandidates,
+            needsAccessibilitySetup = outcome.requiresAccessibilitySetup
+        )
+        return exec to outcome.updatedContext
+    }
 
     fun detectInstalledMessagingPlatforms(): Map<SocialPlatform, String?> =
         socialRouter.detectInstalledPlatforms()
@@ -463,7 +529,14 @@ class NexusDeviceController(private val context: Context) {
         permittedPackages: Set<String>
     ): ExecutionResult {
         val socialPlatform = SocialPlatform.fromId(platform)
-        val candidates = findContactCandidates(recipientQuery, encryptedAliases)
+        var candidates = findContactCandidates(recipientQuery, encryptedAliases)
+        if (candidates.isEmpty() && socialPlatform == SocialPlatform.INSTAGRAM) {
+            candidates = InstagramTargetResolver.resolveAccountCandidates(
+                query = recipientQuery,
+                encryptedAliases = encryptedAliases,
+                phoneContacts = cachedContacts
+            )
+        }
         if (candidates.size > 1) {
             return ExecutionResult(
                 success = false,
@@ -481,6 +554,69 @@ class NexusDeviceController(private val context: Context) {
             style = com.example.messaging.MessageOutputStyle.HINGLISH
         )
         return executeSocialMessageDirect(request, permittedPackages)
+    }
+
+    suspend fun executeWhatsAppStatusControl(
+        command: NexusCommand.WhatsAppStatusControl,
+        encryptedAliases: List<DecryptedContactAlias>,
+        permittedPackages: Set<String>
+    ): ExecutionResult {
+        whatsappMediaManager.checkWhatsAppPermission(permittedPackages)?.let { return it }
+        var resolvedName: String? = null
+        val query = command.contactQuery?.takeIf { it.isNotBlank() }
+        if (query != null) {
+            val candidates = findContactCandidates(query, encryptedAliases)
+            if (candidates.isEmpty()) {
+                return ExecutionResult(
+                    success = false,
+                    title = "Contact \"$query\" not found",
+                    detail = if (hasPermission(Manifest.permission.READ_CONTACTS)) {
+                        "No saved contact matched \"$query\"."
+                    } else {
+                        "Grant Contacts permission so Nexus can look up \"$query\"."
+                    },
+                    needsPermission = if (hasPermission(Manifest.permission.READ_CONTACTS)) null else Manifest.permission.READ_CONTACTS
+                )
+            }
+            if (candidates.size > 1) {
+                return ExecutionResult(
+                    success = false,
+                    title = "Multiple contacts match \"$query\"",
+                    detail = "Select the exact contact for this WhatsApp Status action:",
+                    ambiguousContacts = candidates.take(4)
+                )
+            }
+            resolvedName = candidates.first().first
+        }
+        return whatsappMediaManager.executeStatusAction(
+            action = command.action,
+            resolvedContactName = resolvedName,
+            emoji = command.emoji,
+            permittedPackages = permittedPackages
+        )
+    }
+
+    private suspend fun executeWhatsAppMediaFallback(
+        command: NexusCommand.WhatsAppMediaCommand,
+        encryptedAliases: List<DecryptedContactAlias>,
+        permittedPackages: Set<String>
+    ): ExecutionResult {
+        if (command.action == WhatsAppMediaAction.OPEN_IN_GALLERY) {
+            return whatsappMediaManager.openSystemGalleryApp()
+        }
+        val query = command.contactQuery?.takeIf { it.isNotBlank() }
+        if (query != null && command.action == WhatsAppMediaAction.OPEN_CHAT_MEDIA) {
+            val candidates = findContactCandidates(query, encryptedAliases)
+            if (candidates.size == 1) {
+                val target = candidates.first()
+                return whatsappMediaManager.openWhatsAppChatMedia(target.first, target.second, permittedPackages)
+            }
+        }
+        return ExecutionResult(
+            success = false,
+            title = "Use the Media Hub to pick or link WhatsApp media",
+            detail = "Pick a photo/video or link your WhatsApp Media folder cleanly without broad storage permissions."
+        )
     }
 
     private fun executeSnapchatSelfie(
@@ -528,6 +664,139 @@ class NexusDeviceController(private val context: Context) {
         }
     }
 
+    suspend fun executeContextualAction(
+        command: NexusCommand.ContextualAction,
+        encryptedAliases: List<DecryptedContactAlias>,
+        permittedPackages: Set<String>
+    ): ExecutionResult {
+        return when (command.action) {
+            ContextualActionType.OPEN_CHAT -> {
+                val target = command.targetEntity?.takeIf { it.isNotBlank() }
+                    ?: return ExecutionResult(
+                        success = false,
+                        title = "Contact name needed",
+                        detail = "Say which contact's chat should be opened."
+                    )
+                val platformName = command.targetApp ?: "WhatsApp"
+                if (platformName.equals("Instagram", ignoreCase = true)) {
+                    return executeInstagramControl(
+                        command = NexusCommand.InstagramControl(
+                            rawText = command.rawText,
+                            strippedText = command.strippedText,
+                            language = command.language,
+                            wakeWordMatched = command.wakeWordMatched,
+                            action = InstagramAction.OPEN_DM_CHAT,
+                            targetQuery = target,
+                            useCurrentContext = true
+                        ),
+                        encryptedAliases = encryptedAliases,
+                        permittedPackages = permittedPackages
+                    ).first
+                }
+                whatsappMediaManager.checkWhatsAppPermission(permittedPackages)?.let { return it }
+                val candidates = findContactCandidates(target, encryptedAliases)
+                if (candidates.isEmpty()) {
+                    return ExecutionResult(
+                        success = false,
+                        title = "Contact \"$target\" not found",
+                        detail = if (hasPermission(Manifest.permission.READ_CONTACTS)) {
+                            "No saved contact matched \"$target\"."
+                        } else {
+                            "Grant Contacts permission so Nexus can open \"$target\"'s chat."
+                        },
+                        needsPermission = if (hasPermission(Manifest.permission.READ_CONTACTS)) null else Manifest.permission.READ_CONTACTS
+                    )
+                }
+                if (candidates.size > 1) {
+                    return ExecutionResult(
+                        success = false,
+                        title = "Multiple contacts match \"$target\"",
+                        detail = "Select the exact contact whose chat you want to open:",
+                        ambiguousContacts = candidates.take(4)
+                    )
+                }
+                val resolved = candidates.first()
+                openWhatsAppChatDirect(resolved.first, resolved.second)
+            }
+
+            ContextualActionType.OPEN_FIRST_RESULT,
+            ContextualActionType.FIND_ANOTHER_RESULT,
+            ContextualActionType.OPEN_LATEST_POST,
+            ContextualActionType.LIKE_CURRENT,
+            ContextualActionType.SCROLL_NEXT,
+            ContextualActionType.SCROLL_PREVIOUS,
+            ContextualActionType.TOGGLE_CURRENT_SETTING,
+            ContextualActionType.NAVIGATE_BACK -> {
+                val svc = NexusAccessibilityService.getActiveInstance()
+                if (svc != null && NexusAccessibilityService.isConnected()) {
+                    val outcome = svc.executeContextualUiAction(
+                        action = command.action,
+                        targetQuery = command.targetEntity,
+                        desiredState = command.desiredState,
+                        permittedPackages = permittedPackages
+                    )
+                    if (outcome.success) {
+                        return ExecutionResult(
+                            success = true,
+                            title = outcome.title,
+                            detail = outcome.detail
+                        )
+                    }
+                    // Fallback for browser "Find another website" if search query exists and screen wasn't clickable
+                    if (command.action == ContextualActionType.FIND_ANOTHER_RESULT &&
+                        !command.inputText.isNullOrBlank()
+                    ) {
+                        return executeGoogleSearch("${command.inputText} alternative guide")
+                    }
+                    ExecutionResult(
+                        success = false,
+                        title = outcome.title,
+                        detail = outcome.detail
+                    )
+                } else if (command.action == ContextualActionType.FIND_ANOTHER_RESULT &&
+                    !command.inputText.isNullOrBlank()
+                ) {
+                    executeGoogleSearch("${command.inputText} alternative site")
+                } else {
+                    ExecutionResult(
+                        success = false,
+                        title = "Accessibility Control needed",
+                        detail = "Enable Nexus Accessibility Control in Privacy to perform '${command.action.label}' on screen.",
+                        needsAccessibilitySetup = true
+                    )
+                }
+            }
+
+            ContextualActionType.REPEAT_LAST_TASK,
+            ContextualActionType.CONTINUE_TASK -> ExecutionResult(
+                success = false,
+                title = "No repeatable task available",
+                detail = "Speak a command first so Nexus can repeat or continue it."
+            )
+        }
+    }
+
+    fun openWhatsAppChatDirect(contactName: String, phone: String): ExecutionResult {
+        val digits = phone.replace(Regex("[^0-9]"), "")
+        val normalizedPhone = if (digits.length == 10) "91$digits" else digits
+        val waIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://wa.me/$normalizedPhone")
+        ).apply {
+            setPackage("com.whatsapp")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(waIntent) }.isSuccess) {
+            ExecutionResult(
+                success = true,
+                title = "Opened $contactName's chat",
+                detail = "Navigated to $contactName on WhatsApp."
+            )
+        } else {
+            launchAppByPackage("com.whatsapp", "WhatsApp")
+        }
+    }
+
     fun executeSystemControl(
         target: SystemControlTarget,
         state: DesiredToggleState
@@ -541,11 +810,7 @@ class NexusDeviceController(private val context: Context) {
                 "Bluetooth Settings",
                 "Opened Bluetooth controls."
             )
-            SystemControlTarget.BRIGHTNESS -> openSettingsScreen(
-                Settings.ACTION_DISPLAY_SETTINGS,
-                "Display & Brightness",
-                "Opened Display brightness controls."
-            )
+            SystemControlTarget.BRIGHTNESS -> adjustBrightness(state)
             SystemControlTarget.SETTINGS -> openSettingsScreen(
                 Settings.ACTION_SETTINGS,
                 "System Settings",
@@ -555,11 +820,23 @@ class NexusDeviceController(private val context: Context) {
             SystemControlTarget.VOLUME_DOWN -> adjustAudio(AudioManager.ADJUST_LOWER, "Volume decreased")
             SystemControlTarget.MUTE -> setRingerSilent(silent = true)
             SystemControlTarget.UNMUTE -> setRingerSilent(silent = false)
-            SystemControlTarget.NAV_BACK -> openSettingsScreen(
-                Settings.ACTION_SETTINGS,
-                "System Settings",
-                "Use device Back gesture/button to return."
-            )
+            SystemControlTarget.NAV_BACK -> {
+                val svc = NexusAccessibilityService.getActiveInstance()
+                if (svc != null && NexusAccessibilityService.isConnected() && svc.performGlobalBack()) {
+                    ExecutionResult(
+                        success = true,
+                        title = "Navigated back",
+                        detail = "Returned to the previous screen."
+                    )
+                } else {
+                    ExecutionResult(
+                        success = false,
+                        title = "Accessibility Control needed",
+                        detail = "Enable Accessibility Control in Privacy for hands-free Back navigation.",
+                        needsAccessibilitySetup = true
+                    )
+                }
+            }
             SystemControlTarget.NAV_HOME -> navigateHomeScreen()
             SystemControlTarget.NAV_RECENTS -> navigateHomeScreen()
             SystemControlTarget.NOTIFICATIONS -> openSettingsScreen(
@@ -569,6 +846,40 @@ class NexusDeviceController(private val context: Context) {
             )
             SystemControlTarget.QUICK_SETTINGS -> openConnectivityPanel(isWifi = true)
         }
+    }
+
+    private fun adjustBrightness(state: DesiredToggleState): ExecutionResult {
+        if (state != DesiredToggleState.TOGGLE && Settings.System.canWrite(context)) {
+            return runCatching {
+                val cr = context.contentResolver
+                val current = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, 128)
+                val delta = if (state == DesiredToggleState.ON) 38 else -38
+                val next = (current + delta).coerceIn(15, 255)
+                Settings.System.putInt(
+                    cr,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+                Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, next)
+                val pct = ((next / 255f) * 100f).toInt().coerceIn(5, 100)
+                ExecutionResult(
+                    success = true,
+                    title = if (state == DesiredToggleState.ON) "Brightness increased ($pct%)" else "Brightness decreased ($pct%)",
+                    detail = "Adjusted screen brightness."
+                )
+            }.getOrElse {
+                openSettingsScreen(
+                    Settings.ACTION_DISPLAY_SETTINGS,
+                    "Display & Brightness",
+                    "Opened Display brightness controls."
+                )
+            }
+        }
+        return openSettingsScreen(
+            Settings.ACTION_DISPLAY_SETTINGS,
+            "Display & Brightness",
+            "Opened Display brightness controls."
+        )
     }
 
     private fun toggleFlashlight(state: DesiredToggleState): ExecutionResult {

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -35,17 +36,26 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -77,6 +87,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -84,9 +95,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.context.ContextDashboardUiState
 import com.example.data.NexusSettings
 import com.example.gesture.DetectedGesture
 import com.example.messaging.MessageOutputStyle
+import com.example.messaging.WhatsAppMediaCandidate
+import com.example.messaging.WhatsAppMediaType
+import com.example.security.VoiceLockSecurityLayer
+import com.example.ui.ActiveWhatsAppMediaUi
 import com.example.ui.LastExecutionCard
 import com.example.ui.PendingConfirmationUi
 import com.example.ui.PermissionSnapshot
@@ -139,6 +155,18 @@ fun AgentHomeScreen(
     onRequestNotificationPermission: () -> Unit,
     onRequestContactsAndCall: () -> Unit,
     onToggleFloatingHomeMic: (Boolean) -> Unit,
+    whatsappMediaState: ActiveWhatsAppMediaUi = ActiveWhatsAppMediaUi(),
+    onPickMedia: () -> Unit = {},
+    onLinkWhatsAppFolder: () -> Unit = {},
+    onSelectMediaCandidate: (WhatsAppMediaCandidate) -> Unit = {},
+    onSaveActiveMediaToGallery: () -> Unit = {},
+    onOpenActiveMediaInGallery: () -> Unit = {},
+    onShareActiveMediaOnWhatsApp: () -> Unit = {},
+    onOpenSuggestedChatMedia: (String, String) -> Unit = { _, _ -> },
+    onClearActiveMedia: () -> Unit = {},
+    onOpenAccessibilitySettings: () -> Unit = {},
+    contextDashboard: ContextDashboardUiState = ContextDashboardUiState(),
+    onClearContext: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandDraft by remember { mutableStateOf("") }
@@ -296,22 +324,36 @@ fun AgentHomeScreen(
                         else MaterialTheme.colorScheme.secondaryContainer,
                         shape = RoundedCornerShape(20.dp),
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(20.dp))
                             .clickable { if (isLocked) onVerifyOwnerNow() else onLockSession() }
+                            .testTag("home_voicelock_pill")
                     ) {
-                        Icon(
-                            imageVector = if (isLocked) Icons.Rounded.Lock else Icons.Rounded.VerifiedUser,
-                            contentDescription = "Owner lock",
-                            tint = if (isLocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.padding(7.dp).size(15.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isLocked) Icons.Rounded.Lock else Icons.Rounded.VerifiedUser,
+                                contentDescription = "VoiceLock status",
+                                tint = if (isLocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            val simSuffix = speakerAuth.lastSimilarityPercent?.let { " $it%" }.orEmpty()
+                            Text(
+                                text = if (isLocked) "VOICELOCK" else "OWNER$simSuffix",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isLocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+                            )
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Letter-Free Animated Voice Core (no N logo on Home)
+            // Letter-Free Animated Voice Core (tapping listens & runs parallel VoiceLock per command)
             VoiceTriggerOrb(
                 isListening = speechState.isListening || speakerAuth.isVerifying,
                 isLocked = isLocked,
@@ -319,34 +361,85 @@ fun AgentHomeScreen(
                 onClick = {
                     if (!permissions.micGranted) {
                         onRequestMicPermission()
-                    } else if (isLocked) {
-                        onVerifyOwnerNow()
                     } else {
                         onOrbClick()
                     }
                 }
             )
 
+            // Observable VoiceLock Pipeline Stage Pill
+            val inPipeline = speechState.isListening ||
+                speechState.isMicHardwareActive ||
+                speakerAuth.isVerifying ||
+                speechState.phase == VoicePipelinePhase.VERIFYING_SPEAKER ||
+                speechState.phase == VoicePipelinePhase.UNDERSTANDING ||
+                speechState.phase == VoicePipelinePhase.EXECUTING
+            if (inPipeline || speechState.phase == VoicePipelinePhase.REJECTED) {
+                Surface(
+                    color = when {
+                        speechState.isMicHardwareActive || speechState.isListening -> MaterialTheme.colorScheme.errorContainer
+                        speechState.phase == VoicePipelinePhase.REJECTED -> MaterialTheme.colorScheme.errorContainer
+                        else -> GoldContainer
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.padding(bottom = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (speechState.isListening || speechState.isMicHardwareActive) Icons.Rounded.Mic else Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = if (speechState.isListening || speechState.isMicHardwareActive || speechState.phase == VoicePipelinePhase.REJECTED) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                ChampagneGold
+                            },
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = when {
+                                speakerAuth.isVerifying -> "VERIFYING VOICEPRINT"
+                                speechState.isListening || speechState.isMicHardwareActive -> "MIC ACTIVE • ${speechState.activeLocaleTag.uppercase()}"
+                                else -> speechState.phase.badgeLabel
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (speechState.isListening || speechState.isMicHardwareActive || speechState.phase == VoicePipelinePhase.REJECTED) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                ChampagneGold
+                            }
+                        )
+                    }
+                }
+            }
+
             Text(
                 text = when {
                     !permissions.micGranted -> "Tap orb to enable voice agent"
                     speakerAuth.isVerifying -> speakerAuth.message
-                    isLocked -> "Tap orb to verify your voiceprint"
                     speechState.isListening && speechState.partialText.isNotBlank() ->
                         "\"${speechState.partialText}\""
                     speechState.isListening -> "Listening (${speechState.activeLocaleTag})..."
-                    speechState.phase == VoicePipelinePhase.PROCESSING -> "Understanding command..."
+                    speechState.phase == VoicePipelinePhase.VERIFYING_SPEAKER -> "Verifying speaker & anti-spoofing..."
+                    speechState.phase == VoicePipelinePhase.UNDERSTANDING -> "Understanding command..."
+                    speechState.phase == VoicePipelinePhase.EXECUTING -> "Executing securely..."
                     speechState.phase == VoicePipelinePhase.AWAITING_CONFIRMATION -> "Awaiting confirmation..."
                     isSpeaking -> "Speaking... (Tap Stop or Orb to interrupt)"
                     speechState.errorMessage != null -> speechState.errorMessage
+                    isLocked -> "VoiceLock Armed • Tap orb to speak & auto-verify"
                     else -> "Tap orb & speak in Hindi, Hinglish, or English"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = when {
-                    isLocked || speechState.errorMessage != null -> MaterialTheme.colorScheme.error
-                    speechState.isListening || speechState.phase == VoicePipelinePhase.PROCESSING ->
-                        MaterialTheme.colorScheme.primary
-                    speechState.phase == VoicePipelinePhase.AWAITING_CONFIRMATION || isSpeaking -> ChampagneGold
+                    speechState.phase == VoicePipelinePhase.REJECTED || speechState.errorMessage != null -> MaterialTheme.colorScheme.error
+                    speechState.isListening ||
+                        speechState.phase == VoicePipelinePhase.VERIFYING_SPEAKER ||
+                        speechState.phase == VoicePipelinePhase.UNDERSTANDING ||
+                        speechState.phase == VoicePipelinePhase.EXECUTING -> MaterialTheme.colorScheme.primary
+                    speechState.phase == VoicePipelinePhase.AWAITING_CONFIRMATION || isSpeaking || isLocked -> ChampagneGold
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 textAlign = TextAlign.Center,
@@ -524,14 +617,18 @@ fun AgentHomeScreen(
             // Instant 1-Tap Agent Task Chips with Animated Shimmer Backgrounds
             val quickTasks = remember(settings.wakeWord) {
                 listOf(
-                    "Hey ${settings.wakeWord} open Instagram",
-                    "Call Papa Jii",
+                    "Next reel",
+                    "Explore page kholo",
+                    "Instagram ke saved reels kholo",
+                    "Instagram archive kholo",
+                    "WhatsApp status kholo",
+                    "Papa ka status kholo",
+                    "Papa ne jo latest photo bheji hai, use kholo",
+                    "Gallery mein meri saved WhatsApp photo dikhao",
                     "WhatsApp par Papa ko Hinglish mein message bhejo: Main ghar aa raha hoon",
-                    "Instagram par Rahul ko DM karo",
-                    "Search Google for latest tech",
-                    "Open YouTube",
-                    "Open Snapchat",
-                    "Open Telegram"
+                    "Call Papa Jii",
+                    "Hey ${settings.wakeWord} open Instagram",
+                    "Search Google for latest tech"
                 )
             }
 
@@ -560,6 +657,14 @@ fun AgentHomeScreen(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Live Context & Session HUD Card
+            ContextSessionHudCard(
+                dashboard = contextDashboard,
+                onClearContext = onClearContext
+            )
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -909,15 +1014,73 @@ fun AgentHomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
+                            exec.voiceLockDecision?.let { gate ->
+                                if (gate.speakerSimilarity != null || gate.antiSpoof != null || gate.failedLayer != null) {
+                                    Surface(
+                                        color = if (gate.authorized) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                        else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Shield,
+                                                contentDescription = "VoiceLock layers",
+                                                tint = if (gate.authorized) MaterialTheme.colorScheme.secondary
+                                                else MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            val simTxt = gate.speakerSimilarity?.let { "Match ${(it * 100).toInt()}%" }
+                                            val livTxt = gate.antiSpoof?.let { "Liveness ${(it.livenessScore * 100).toInt()}%" }
+                                            val layerSummary = listOfNotNull(simTxt, livTxt, gate.failedLayer?.let { "Failed L${it.layerNumber}" })
+                                                .ifEmpty { listOf(gate.userMessage) }
+                                                .joinToString(" • ")
+                                            Text(
+                                                text = "VoiceLock: $layerSummary",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (gate.authorized) MaterialTheme.colorScheme.secondary
+                                                else MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!exec.result.success &&
+                                exec.voiceLockDecision?.failedLayer == VoiceLockSecurityLayer.LAYER_1_SPEAKER_IDENTITY &&
+                                hasEnrolledVoice &&
+                                settings.ownerVoiceLockEnabled
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onVerifyOwnerNow,
+                                    modifier = Modifier.testTag("verify_voicelock_inline_btn")
+                                ) {
+                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Verify Owner Voiceprint Now")
+                                }
+                            }
+
                             if (exec.result.ambiguousContacts.isNotEmpty()) {
+                                val isSocialSelect = exec.intentLabel.startsWith("Instagram") ||
+                                    exec.intentLabel.startsWith("WhatsApp")
                                 exec.result.ambiguousContacts.forEachIndexed { idx, (name, phone) ->
+                                    val choiceLabel = if (isSocialSelect) {
+                                        if (name == phone || phone.isBlank()) "Select $name" else "Select $name ($phone)"
+                                    } else {
+                                        "Call $name ($phone)"
+                                    }
                                     FilledTonalButton(
                                         onClick = { onSelectDisambiguatedContact(name, phone) },
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("result_contact_choice_$idx")
                                     ) {
-                                        Text("Call $name ($phone)")
+                                        Text(choiceLabel)
                                     }
                                 }
                             } else if (exec.result.blockedPackageName != null && exec.result.blockedAppLabel != null) {
@@ -932,11 +1095,302 @@ fun AgentHomeScreen(
                                 ) {
                                     Text("Grant Green-Tick & Open ${exec.result.blockedAppLabel}")
                                 }
+                            } else if (exec.result.needsAccessibilitySetup) {
+                                FilledTonalButton(
+                                    onClick = onOpenAccessibilitySettings,
+                                    modifier = Modifier.testTag("enable_instagram_accessibility_btn")
+                                ) {
+                                    Text("Enable Context Accessibility Control")
+                                }
                             } else if (exec.result.needsPermission != null) {
                                 FilledTonalButton(onClick = onRequestContactsAndCall) {
                                     Text("Grant Contacts & Call Access")
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // WhatsApp Status & Media Hub Card (shows active photo/video, multi-match picker, & folder/picker tools)
+            val showExpandedMediaHub = whatsappMediaState.activeItem != null ||
+                whatsappMediaState.candidateMatches.isNotEmpty() ||
+                whatsappMediaState.suggestedChatContact != null ||
+                whatsappMediaState.title.isNotBlank()
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (showExpandedMediaHub) ChampagneGold.copy(alpha = 0.55f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("whatsapp_media_hub_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Collections,
+                                contentDescription = null,
+                                tint = ChampagneGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "WhatsApp Media & Gallery",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (showExpandedMediaHub) {
+                            IconButton(
+                                onClick = onClearActiveMedia,
+                                modifier = Modifier.testTag("clear_media_hub_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear selected media",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (whatsappMediaState.isWorking) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = ChampagneGold
+                        )
+                    }
+
+                    if (whatsappMediaState.title.isNotBlank()) {
+                        Text(
+                            text = whatsappMediaState.title,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ChampagneGold
+                        )
+                    }
+                    if (whatsappMediaState.subtitle.isNotBlank()) {
+                        Text(
+                            text = whatsappMediaState.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    whatsappMediaState.suggestedChatContact?.let { (contactName, phone) ->
+                        FilledTonalButton(
+                            onClick = { onOpenSuggestedChatMedia(contactName, phone) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("open_chat_media_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Open $contactName's WhatsApp Chat Media", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    whatsappMediaState.activeItem?.let { active ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    color = GoldContainer,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.size(56.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        val thumb = whatsappMediaState.activeThumbnail
+                                        if (thumb != null) {
+                                            Image(
+                                                bitmap = thumb,
+                                                contentDescription = active.displayName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = if (active.mediaType == WhatsAppMediaType.VIDEO) Icons.Rounded.VideoLibrary
+                                                else Icons.Rounded.PhotoLibrary,
+                                                contentDescription = active.mediaType.label,
+                                                tint = ChampagneGold,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = active.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${active.mediaType.label} • ${active.sourceLabel}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ChampagneGold
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onSaveActiveMediaToGallery,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("save_media_gallery_btn")
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Save", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenActiveMediaInGallery,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("open_media_gallery_btn")
+                            ) {
+                                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("View", maxLines = 1)
+                            }
+                            Button(
+                                onClick = onShareActiveMediaOnWhatsApp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("share_media_whatsapp_btn")
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Share", maxLines = 1)
+                            }
+                        }
+                    }
+
+                    if (whatsappMediaState.candidateMatches.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            whatsappMediaState.candidateMatches.take(5).forEachIndexed { idx, candidate ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSelectMediaCandidate(candidate) }
+                                        .testTag("media_match_item_$idx")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Surface(
+                                            color = GoldContainer,
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.size(40.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                val itemThumb = whatsappMediaState.matchThumbnails[candidate.uriString]
+                                                if (itemThumb != null) {
+                                                    Image(
+                                                        bitmap = itemThumb,
+                                                        contentDescription = candidate.displayName,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = if (candidate.mediaType == WhatsAppMediaType.VIDEO) Icons.Rounded.VideoLibrary
+                                                        else Icons.Rounded.PhotoLibrary,
+                                                        contentDescription = null,
+                                                        tint = ChampagneGold,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = candidate.displayName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${candidate.mediaType.label} • ${candidate.sourceLabel}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickMedia,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("pick_photo_video_btn")
+                        ) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Pick Photo/Video", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onLinkWhatsAppFolder,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("link_whatsapp_folder_btn")
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (whatsappMediaState.folderLinked) "Folder Linked ✓" else "Link WA Folder",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -1238,3 +1692,230 @@ private fun QuickToggleChip(
         }
     }
 }
+
+@Composable
+private fun ContextSessionHudCard(
+    dashboard: ContextDashboardUiState,
+    onClearContext: () -> Unit
+) {
+    val hasActiveContext = dashboard.turnCount > 0 ||
+        dashboard.currentApp != "None" ||
+        !dashboard.selectedEntity.isNullOrBlank()
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            1.dp,
+            if (hasActiveContext) ChampagneGold.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.outlineVariant
+        ),
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("context_status_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        color = GoldContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Sensors,
+                                contentDescription = "Live context monitor",
+                                tint = ChampagneGold,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = if (dashboard.turnCount > 0) {
+                                "Context & Session HUD (${dashboard.turnCount} turns)"
+                            } else {
+                                "Context & Session HUD"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (dashboard.accessibilityActive) {
+                                "Accessibility: Active • Screen + Conversation"
+                            } else {
+                                "Accessibility: Off • Conversation Fallback"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        color = if (dashboard.isInternetAvailable) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = if (dashboard.isInternetAvailable) "Online" else "Offline Mode",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (dashboard.isInternetAvailable) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                ChampagneGold
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    TextButton(
+                        onClick = onClearContext,
+                        enabled = hasActiveContext,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("clear_context_btn")
+                    ) {
+                        Text("Clear")
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HudMetricTile(
+                    label = "App",
+                    value = dashboard.currentApp,
+                    modifier = Modifier.weight(1f)
+                )
+                HudMetricTile(
+                    label = "Screen",
+                    value = dashboard.currentSection,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HudMetricTile(
+                    label = "Task",
+                    value = dashboard.currentTask,
+                    modifier = Modifier.weight(1f)
+                )
+                HudMetricTile(
+                    label = "Command",
+                    value = dashboard.currentCommand,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HudMetricTile(
+                    label = "Listening",
+                    value = dashboard.listeningStatus,
+                    modifier = Modifier.weight(1f)
+                )
+                HudMetricTile(
+                    label = "VoiceLock",
+                    value = dashboard.voiceLockStatus,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HudMetricTile(
+                    label = "Status",
+                    value = dashboard.processingStatus,
+                    modifier = Modifier.weight(1f)
+                )
+                HudMetricTile(
+                    label = "Confidence",
+                    value = "${dashboard.contextConfidencePercent}%",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            dashboard.selectedEntity?.takeIf { it.isNotBlank() }?.let { selected ->
+                Surface(
+                    color = GoldContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Active Target: $selected",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ChampagneGold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudMetricTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+

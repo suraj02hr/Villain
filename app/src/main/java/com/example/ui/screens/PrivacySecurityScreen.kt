@@ -27,9 +27,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -39,15 +43,21 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -73,9 +83,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.DecryptedContactAlias
 import com.example.data.NexusSettings
 import com.example.data.OwnerVoiceProfile
 import com.example.security.SecuritySelfTestResult
@@ -86,10 +98,11 @@ import com.example.ui.components.AgentRenameDialog
 import com.example.ui.components.CyberHackerDeveloperPlaque
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CinzelFamily
+import com.example.ui.theme.GoldContainer
 
 /**
  * Clean, easy-to-read Privacy & Security section explaining Nexus protections,
- * Keystore AES-256 verification, Owner Voiceprint Lock, and Accessibility Bridge.
+ * Keystore AES-256 verification, 5-Layer VoiceLock / AudioLock, and Hardware Security.
  */
 @Composable
 fun PrivacySecurityScreen(
@@ -107,15 +120,22 @@ fun PrivacySecurityScreen(
     onVerifyOwnerNow: () -> Unit,
     onDeleteVoiceprint: () -> Unit,
     onSetOwnerLock: (Boolean) -> Unit,
+    onSetVoiceLockStrictMode: (Boolean) -> Unit,
+    onSetVoiceLockConsent: (Boolean) -> Unit,
     onSetOwnerEditLock: (Boolean) -> Unit,
     onUnlockEditSession: () -> Unit,
     onLockEditSession: () -> Unit,
     onUpdateWakeWord: (String) -> Unit,
     onWipeAllVault: () -> Unit,
     onRequestMicPermission: () -> Unit,
+    contactAliases: List<DecryptedContactAlias> = emptyList(),
+    onSaveContactAlias: (alias: String, targetName: String, phoneOrHandle: String) -> Unit = { _, _, _ -> },
+    onDeleteContactAlias: (Long) -> Unit = {},
+    onOpenAccessibilitySettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showAddAliasDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -450,12 +470,18 @@ fun PrivacySecurityScreen(
                 }
             }
 
-            // Simple Owner Voiceprint Lock
+            // Nexus VoiceLock / AudioLock (5-Layer Speaker Verification + Anti-Spoofing)
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.ownerVoiceLockEnabled && ownerProfile != null) ChampagneGold.copy(alpha = 0.65f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
                 shape = MaterialTheme.shapes.large,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("voicelock_security_card")
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -466,21 +492,71 @@ fun PrivacySecurityScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.VerifiedUser,
                                 contentDescription = null,
                                 tint = ChampagneGold,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Owner Voice Lock", style = MaterialTheme.typography.titleMedium)
+                            Column {
+                                Text("Nexus VoiceLock / AudioLock", style = MaterialTheme.typography.titleMedium)
+                                val threshPct = (settings.voiceMatchThreshold * 100).toInt()
+                                Text(
+                                    text = when {
+                                        ownerProfile == null -> "Unenrolled • 4 phrases required to arm"
+                                        settings.ownerVoiceLockEnabled && settings.voiceLockStrictMode ->
+                                            "Armed • Strict Mode ($threshPct%)"
+                                        settings.ownerVoiceLockEnabled ->
+                                            "Armed • Balanced Mode ($threshPct%)"
+                                        else -> "Profile saved • Protection paused"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (settings.ownerVoiceLockEnabled && ownerProfile != null) {
+                                        ChampagneGold
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
                         }
                         Switch(
                             checked = settings.ownerVoiceLockEnabled && ownerProfile != null,
                             enabled = ownerProfile != null,
-                            onCheckedChange = onSetOwnerLock
+                            onCheckedChange = onSetOwnerLock,
+                            modifier = Modifier.testTag("owner_voice_lock_switch")
                         )
+                    }
+
+                    // Local-only biometric consent disclosure
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = settings.voiceLockConsentAccepted,
+                                onCheckedChange = onSetVoiceLockConsent,
+                                modifier = Modifier.testTag("voicelock_consent_checkbox")
+                            )
+                            Text(
+                                text = "Store only AES-256 encrypted mathematical speaker embeddings locally (never raw audio recordings).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     if (enrollmentState.isCapturing || speakerAuth.isVerifying) {
@@ -493,27 +569,54 @@ fun PrivacySecurityScreen(
                         )
                     }
 
-                    Text(
-                        text = enrollmentState.statusMessage,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    // Current Enrollment Prompt Highlight
+                    Surface(
+                        color = GoldContainer.copy(alpha = 0.35f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = enrollmentState.statusMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            enrollmentState.lastSampleQuality?.let { quality ->
+                                Text(
+                                    text = "Last sample: $quality",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChampagneGold
+                                )
+                            }
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val enrollLabel = if (ownerProfile != null && enrollmentState.stepIndex == 0) {
+                            "Re-enroll (1/${enrollmentState.totalSteps})"
+                        } else {
+                            "Enroll (${enrollmentState.stepIndex + 1}/${enrollmentState.totalSteps})"
+                        }
                         Button(
                             onClick = {
                                 if (!permissions.micGranted) onRequestMicPermission()
                                 else onRecordEnrollmentSample()
                             },
-                            enabled = !enrollmentState.isCapturing && !speakerAuth.isVerifying,
-                            modifier = Modifier.weight(1f)
+                            enabled = settings.voiceLockConsentAccepted && !enrollmentState.isCapturing && !speakerAuth.isVerifying,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("enroll_voiceprint_btn")
                         ) {
                             Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Enroll (${enrollmentState.stepIndex + 1}/3)")
+                            Text(enrollLabel)
                         }
                         if (ownerProfile != null) {
                             FilledTonalButton(
@@ -522,7 +625,9 @@ fun PrivacySecurityScreen(
                                     else onVerifyOwnerNow()
                                 },
                                 enabled = !enrollmentState.isCapturing && !speakerAuth.isVerifying,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("test_voicelock_btn")
                             ) {
                                 Text("Test Match")
                             }
@@ -530,18 +635,251 @@ fun PrivacySecurityScreen(
                     }
 
                     if (ownerProfile != null) {
+                        // Security Strictness Selector
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = !settings.voiceLockStrictMode,
+                                onClick = { if (settings.voiceLockStrictMode) onSetVoiceLockStrictMode(false) },
+                                label = { Text("Balanced (76%)") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = GoldContainer,
+                                    selectedLabelColor = ChampagneGold
+                                ),
+                                modifier = Modifier.testTag("voicelock_mode_balanced")
+                            )
+                            FilterChip(
+                                selected = settings.voiceLockStrictMode,
+                                onClick = { if (!settings.voiceLockStrictMode) onSetVoiceLockStrictMode(true) },
+                                label = { Text("Strict (84%)") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = GoldContainer,
+                                    selectedLabelColor = ChampagneGold
+                                ),
+                                modifier = Modifier.testTag("voicelock_mode_strict")
+                            )
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = speakerAuth.message,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                            TextButton(onClick = onDeleteVoiceprint) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = speakerAuth.message,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (speakerAuth.isSessionUnlocked) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        ChampagneGold
+                                    }
+                                )
+                                val metrics = listOfNotNull(
+                                    speakerAuth.lastSimilarityPercent?.let { "Speaker $it%" },
+                                    speakerAuth.lastLivenessPercent?.let { "Liveness $it%" }
+                                )
+                                if (metrics.isNotEmpty()) {
+                                    Text(
+                                        text = metrics.joinToString(" • "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = onDeleteVoiceprint,
+                                modifier = Modifier.testTag("remove_voicelock_btn")
+                            ) {
                                 Text("Remove", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+
+                    // Honest probabilistic security notice (5-Layer Defense)
+                    Text(
+                        text = "5-Layer Guard: 1) Speaker Embedding • 2) Replay & Synthetic Liveness • 3) ASR Confidence • 4) Intent Validation • 5) Biometric/PIN Step-Up.\nNote: Voice biometrics are probabilistic; anti-spoofing reduces replay/cloned risks but cannot guarantee 100% immunity. Sensitive actions still require phone Biometric/PIN.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Scoped Instagram Accessibility Control Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (permissions.accessibilityConnected) MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("instagram_accessibility_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccessibilityNew,
+                                contentDescription = null,
+                                tint = if (permissions.accessibilityConnected) MaterialTheme.colorScheme.secondary else ChampagneGold,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text("Context & Voice Accessibility Control", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = if (permissions.accessibilityConnected) {
+                                        "Connected • Active for permitted apps, Browser & Settings"
+                                    } else {
+                                        "Optional • Enables screen context, Reels, Back & result taps"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (permissions.accessibilityConnected) MaterialTheme.colorScheme.secondary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = onOpenAccessibilitySettings,
+                            modifier = Modifier.testTag("open_accessibility_settings_btn")
+                        ) {
+                            Text(if (permissions.accessibilityConnected) "Manage" else "Enable")
+                        }
+                    }
+                    Text(
+                        text = "Runs only when explicitly enabled and after VoiceLock authorization. Observes only permitted app UI sections; never captures passwords or retains private DM text.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Encrypted Saved Nicknames & Instagram @Handles
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("contact_aliases_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AlternateEmail,
+                                contentDescription = null,
+                                tint = ChampagneGold,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text("Saved Nicknames & @Handles", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Map voice nicknames (e.g. \"anshika\" -> @username or phone) in AES-256 vault.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = { showAddAliasDialog = true },
+                            modifier = Modifier.testTag("add_alias_btn")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add")
+                        }
+                    }
+
+                    if (contactAliases.isEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "No saved nicknames yet. Tap Add to link a nickname to an Instagram @username or phone number.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            contactAliases.forEachIndexed { idx, alias ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("contact_alias_item_$idx")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "\"${alias.alias}\" -> ${alias.targetName}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = alias.phoneNumber,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ChampagneGold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onDeleteContactAlias(alias.id) },
+                                            modifier = Modifier.testTag("delete_alias_btn_$idx")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Delete,
+                                                contentDescription = "Delete nickname ${alias.alias}",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -605,6 +943,87 @@ fun PrivacySecurityScreen(
             }
         )
     }
+
+    if (showAddAliasDialog) {
+        AddContactAliasDialog(
+            onDismiss = { showAddAliasDialog = false },
+            onSave = { alias, targetName, phoneOrHandle ->
+                onSaveContactAlias(alias, targetName, phoneOrHandle)
+                showAddAliasDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun AddContactAliasDialog(
+    onDismiss: () -> Unit,
+    onSave: (alias: String, targetName: String, phoneOrHandle: String) -> Unit
+) {
+    var aliasInput by remember { mutableStateOf("") }
+    var targetNameInput by remember { mutableStateOf("") }
+    var handleOrPhoneInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Nickname / @Handle") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Saved locally inside your encrypted vault for voice resolution.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = aliasInput,
+                    onValueChange = { aliasInput = it },
+                    label = { Text("Voice Nickname (e.g. anshika)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("alias_nickname_input")
+                )
+                OutlinedTextField(
+                    value = targetNameInput,
+                    onValueChange = { targetNameInput = it },
+                    label = { Text("Display Name (optional)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("alias_target_name_input")
+                )
+                OutlinedTextField(
+                    value = handleOrPhoneInput,
+                    onValueChange = { handleOrPhoneInput = it },
+                    label = { Text("Instagram @username or Phone") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("alias_handle_or_phone_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        aliasInput.trim(),
+                        targetNameInput.trim().ifEmpty { aliasInput.trim() },
+                        handleOrPhoneInput.trim()
+                    )
+                },
+                enabled = aliasInput.isNotBlank() && handleOrPhoneInput.isNotBlank(),
+                modifier = Modifier.testTag("save_alias_confirm_btn")
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

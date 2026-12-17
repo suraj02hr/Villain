@@ -6,6 +6,8 @@ import com.example.messaging.MessageOutputStyle
 import com.example.messaging.SocialPlatform
 import com.example.voice.NexusCommand
 import com.example.voice.NexusIntentParser
+import com.example.voice.OfflineConversionRule
+import com.example.voice.OfflineVoiceCommandParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -223,5 +225,207 @@ class NexusSocialMessagingUnitTest {
         explicitHindi as NexusCommand.WhatsAppMessage
         assertTrue(explicitHindi.explicitStyleRequested)
         assertEquals(MessageOutputStyle.HINDI, explicitHindi.targetStyle)
+    }
+
+    @Test
+    fun offlineVoiceCommandParser_resolvesAppTargetsRecipientsAndConversionRules() {
+        val enConverted = OfflineVoiceCommandParser.parse(
+            "Hey Nexus, WhatsApp par Home ko English mein message bhejo: kal raat ko m bahar jayunga."
+        )
+        assertEquals(SocialPlatform.WHATSAPP, enConverted.appTarget)
+        assertEquals("home", enConverted.recipient?.lowercase())
+        assertEquals(OfflineConversionRule.CONVERT_TO_ENGLISH, enConverted.conversionRule)
+        assertEquals("I will go out tomorrow night.", enConverted.resolvedMessageBody)
+
+        val verbatimPreserve = OfflineVoiceCommandParser.parse(
+            "WhatsApp par Papa ko message bhejo: Kal 7:30 AM milte hain!"
+        )
+        assertEquals(SocialPlatform.WHATSAPP, verbatimPreserve.appTarget)
+        assertEquals("papa", verbatimPreserve.recipient?.lowercase())
+        assertEquals(OfflineConversionRule.PRESERVE_VERBATIM, verbatimPreserve.conversionRule)
+        assertEquals("Kal 7:30 AM milte hain!", verbatimPreserve.resolvedMessageBody)
+
+        val hindiSpacedAsr = OfflineVoiceCommandParser.parse(
+            "whats app par @rahul_dev ko Hindi mein message bhejo: I am coming home."
+        )
+        assertEquals(SocialPlatform.WHATSAPP, hindiSpacedAsr.appTarget)
+        assertEquals("@rahul_dev", hindiSpacedAsr.recipient?.lowercase())
+        assertEquals(OfflineConversionRule.CONVERT_TO_HINDI, hindiSpacedAsr.conversionRule)
+        assertEquals("मैं घर आ रहा हूँ।", hindiSpacedAsr.resolvedMessageBody)
+
+        val postPositionPlatform = OfflineVoiceCommandParser.parse(
+            "Rahul ko WhatsApp par message bhejo"
+        )
+        assertEquals(SocialPlatform.WHATSAPP, postPositionPlatform.appTarget)
+        assertEquals("rahul", postPositionPlatform.recipient?.lowercase())
+        assertTrue(postPositionPlatform.needsBodyDictation)
+    }
+
+    @Test
+    fun devanagariBoundariesAndVerbCompounds_doNotCorruptContactNamesOrCommands() {
+        val ankitMsg = OfflineVoiceCommandParser.parse(
+            "अंकित को व्हाट्सएप पर मैसेज कर दो: मैं रास्ते में हूँ"
+        )
+        assertEquals(SocialPlatform.WHATSAPP, ankitMsg.appTarget)
+        assertEquals("अंकित", ankitMsg.recipient)
+        assertEquals("मैं रास्ते में हूँ", ankitMsg.resolvedMessageBody)
+
+        val vikasCall = OfflineVoiceCommandParser.parse("विकास को कॉल करो")
+        assertTrue(vikasCall.command is NexusCommand.CallContact)
+        assertEquals("विकास", vikasCall.recipient)
+
+        val devanagariToEnglish = LocalMessageStyleConverter.convertOffline(
+            "मैं 15 मिनट में पहुँचूँगा",
+            MessageOutputStyle.ENGLISH
+        )
+        assertEquals("I will reach in 15 minutes.", devanagariToEnglish)
+
+        val englishToHinglishEta = LocalMessageStyleConverter.convertOffline(
+            "I will reach in 20 minutes",
+            MessageOutputStyle.HINGLISH
+        )
+        assertEquals("Main 20 minute mein pahunchunga.", englishToHinglishEta)
+
+        val hinglishToHindiEta = LocalMessageStyleConverter.convertOffline(
+            "Main 12 minute mein pahunchunga",
+            MessageOutputStyle.HINDI
+        )
+        assertEquals("मैं 12 मिनट में पहुँचूँगा।", hinglishToHindiEta)
+    }
+
+    @Test
+    fun whatsappStatusCommands_parseHindiHinglishAndEnglish() {
+        val openStatus = NexusIntentParser.parse("Nexus, WhatsApp status kholo.")
+        assertTrue(openStatus is NexusCommand.WhatsAppStatusControl)
+        openStatus as NexusCommand.WhatsAppStatusControl
+        assertEquals(com.example.messaging.WhatsAppStatusAction.OPEN_UPDATES, openStatus.action)
+
+        val papaStatus = NexusIntentParser.parse("Papa ka status kholo.")
+        assertTrue(papaStatus is NexusCommand.WhatsAppStatusControl)
+        papaStatus as NexusCommand.WhatsAppStatusControl
+        assertEquals(com.example.messaging.WhatsAppStatusAction.OPEN_CONTACT_STATUS, papaStatus.action)
+        assertEquals("papa", papaStatus.contactQuery?.lowercase())
+
+        val likeRahul = NexusIntentParser.parse("Rahul ke status ko like karo.")
+        assertTrue(likeRahul is NexusCommand.WhatsAppStatusControl)
+        likeRahul as NexusCommand.WhatsAppStatusControl
+        assertEquals(com.example.messaging.WhatsAppStatusAction.LIKE_STATUS, likeRahul.action)
+        assertEquals("rahul", likeRahul.contactQuery?.lowercase())
+
+        val reactFire = NexusIntentParser.parse("React to Rahul's status with 🔥")
+        assertTrue(reactFire is NexusCommand.WhatsAppStatusControl)
+        reactFire as NexusCommand.WhatsAppStatusControl
+        assertEquals(com.example.messaging.WhatsAppStatusAction.REACT_STATUS, reactFire.action)
+        assertEquals("rahul", reactFire.contactQuery?.lowercase())
+        assertEquals("🔥", reactFire.emoji)
+
+        val nextStatus = NexusIntentParser.parse("Agla status kholo.")
+        assertTrue(nextStatus is NexusCommand.WhatsAppStatusControl)
+        assertEquals(
+            com.example.messaging.WhatsAppStatusAction.NEXT_STATUS,
+            (nextStatus as NexusCommand.WhatsAppStatusControl).action
+        )
+
+        val prevStatus = NexusIntentParser.parse("Pichhla status dikhao.")
+        assertTrue(prevStatus is NexusCommand.WhatsAppStatusControl)
+        assertEquals(
+            com.example.messaging.WhatsAppStatusAction.PREVIOUS_STATUS,
+            (prevStatus as NexusCommand.WhatsAppStatusControl).action
+        )
+
+        val returnUpdates = NexusIntentParser.parse("Return to WhatsApp Updates screen.")
+        assertTrue(returnUpdates is NexusCommand.WhatsAppStatusControl)
+        assertEquals(
+            com.example.messaging.WhatsAppStatusAction.OPEN_UPDATES,
+            (returnUpdates as NexusCommand.WhatsAppStatusControl).action
+        )
+
+        val devanagariStatus = NexusIntentParser.parse("राहुल के स्टेटस को लाइक करो")
+        assertTrue(devanagariStatus is NexusCommand.WhatsAppStatusControl)
+        devanagariStatus as NexusCommand.WhatsAppStatusControl
+        assertEquals(com.example.messaging.WhatsAppStatusAction.LIKE_STATUS, devanagariStatus.action)
+        assertEquals("राहुल", devanagariStatus.contactQuery)
+    }
+
+    @Test
+    fun whatsappPhotoAndVideoCommands_parseContactsDatesContextAndActions() {
+        val papaPhoto = NexusIntentParser.parse("Papa ne jo latest photo bheji hai, use kholo.")
+        assertTrue(papaPhoto is NexusCommand.WhatsAppMediaCommand)
+        papaPhoto as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.FIND_AND_OPEN, papaPhoto.action)
+        assertEquals(com.example.messaging.WhatsAppMediaType.PHOTO, papaPhoto.mediaType)
+        assertEquals("papa", papaPhoto.contactQuery?.lowercase())
+
+        val rahulDownload = NexusIntentParser.parse("Rahul ki bheji hui photo download karo.")
+        assertTrue(rahulDownload is NexusCommand.WhatsAppMediaCommand)
+        rahulDownload as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.DOWNLOAD_TO_GALLERY, rahulDownload.action)
+        assertEquals(com.example.messaging.WhatsAppMediaType.PHOTO, rahulDownload.mediaType)
+        assertEquals("rahul", rahulDownload.contactQuery?.lowercase())
+
+        val momVideo = NexusIntentParser.parse("Mom ki last video kholo.")
+        assertTrue(momVideo is NexusCommand.WhatsAppMediaCommand)
+        momVideo as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.FIND_AND_OPEN, momVideo.action)
+        assertEquals(com.example.messaging.WhatsAppMediaType.VIDEO, momVideo.mediaType)
+        assertEquals("mom", momVideo.contactQuery?.lowercase())
+
+        val saveCurrent = NexusIntentParser.parse("Is photo ko gallery mein save karo.")
+        assertTrue(saveCurrent is NexusCommand.WhatsAppMediaCommand)
+        saveCurrent as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.DOWNLOAD_TO_GALLERY, saveCurrent.action)
+        assertTrue(saveCurrent.useCurrentContext)
+
+        val openGallery = NexusIntentParser.parse("Gallery mein meri saved WhatsApp photo dikhao.")
+        assertTrue(openGallery is NexusCommand.WhatsAppMediaCommand)
+        openGallery as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.OPEN_IN_GALLERY, openGallery.action)
+        assertEquals(com.example.messaging.WhatsAppMediaType.PHOTO, openGallery.mediaType)
+
+        val shareCurrent = NexusIntentParser.parse("Is photo ko WhatsApp par Papa ko share karo.")
+        assertTrue(shareCurrent is NexusCommand.WhatsAppMediaCommand)
+        shareCurrent as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.SHARE_VIA_WHATSAPP, shareCurrent.action)
+        assertTrue(shareCurrent.useCurrentContext)
+        assertEquals("papa", shareCurrent.contactQuery?.lowercase())
+
+        val datedPhoto = NexusIntentParser.parse("Kal ki WhatsApp photo dikhao.")
+        assertTrue(datedPhoto is NexusCommand.WhatsAppMediaCommand)
+        datedPhoto as NexusCommand.WhatsAppMediaCommand
+        assertEquals("Yesterday", datedPhoto.dateHint)
+        assertEquals(1, datedPhoto.relativeDateDays)
+
+        val chatMedia = NexusIntentParser.parse("Papa ke WhatsApp chat media kholo.")
+        assertTrue(chatMedia is NexusCommand.WhatsAppMediaCommand)
+        chatMedia as NexusCommand.WhatsAppMediaCommand
+        assertEquals(com.example.messaging.WhatsAppMediaAction.OPEN_CHAT_MEDIA, chatMedia.action)
+        assertEquals("papa", chatMedia.contactQuery?.lowercase())
+
+        val contextFollowUp = NexusIntentParser.analyze(
+            rawInput = "Open his latest WhatsApp photo",
+            context = com.example.ai.ConversationContextSnapshot(lastContactName = "Amit Sharma")
+        ).command
+        assertTrue(contextFollowUp is NexusCommand.WhatsAppMediaCommand)
+        contextFollowUp as NexusCommand.WhatsAppMediaCommand
+        assertEquals("Amit Sharma", contextFollowUp.contactQuery)
+    }
+
+    @Test
+    fun offlineParserAndNonCollision_handleStatusMediaAndGeneralQueriesCleanly() {
+        val offlineStatus = OfflineVoiceCommandParser.parse("Papa ka status kholo.")
+        assertEquals(SocialPlatform.WHATSAPP, offlineStatus.appTarget)
+        assertEquals("papa", offlineStatus.recipient?.lowercase())
+        assertTrue(offlineStatus.command is NexusCommand.WhatsAppStatusControl)
+
+        val offlineMedia = OfflineVoiceCommandParser.parse("Rahul ki bheji hui photo download karo.")
+        assertEquals(SocialPlatform.WHATSAPP, offlineMedia.appTarget)
+        assertEquals("rahul", offlineMedia.recipient?.lowercase())
+        assertTrue(offlineMedia.command is NexusCommand.WhatsAppMediaCommand)
+
+        val cameraCmd = NexusIntentParser.parse("Take a photo")
+        assertTrue(cameraCmd is NexusCommand.OpenCamera)
+
+        val trainCmd = NexusIntentParser.parse("Check train status")
+        assertFalse(trainCmd is NexusCommand.WhatsAppStatusControl)
     }
 }

@@ -5,20 +5,28 @@ import android.app.Application
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.provider.Settings
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
+import com.example.accessibility.NexusAccessibilityService
 import com.example.ai.AiInterpretationOutcome
 import com.example.ai.AiMessageConversionOutcome
 import com.example.ai.AiRepository
-import com.example.ai.ConversationContextSnapshot
 import com.example.ai.FirebaseAiIntentRepository
 import com.example.automation.ExecutionResult
 import com.example.automation.InstalledAppInfo
 import com.example.automation.NexusDeviceController
+import com.example.context.AmbiguityStatus
+import com.example.context.ContextDashboardUiState
+import com.example.context.ContextualActionType
+import com.example.context.NexusContextManager
 import com.example.data.DecryptedAuditEntry
 import com.example.data.DecryptedContactAlias
 import com.example.data.NexusSettings
@@ -27,15 +35,26 @@ import com.example.data.OwnerVoiceProfile
 import com.example.data.local.NexusDatabase
 import com.example.gesture.DetectedGesture
 import com.example.gesture.HandGestureController
+import com.example.instagram.InstagramAction
+import com.example.instagram.InstagramContextType
+import com.example.instagram.InstagramTargetResolver
 import com.example.messaging.DeliveryCapability
 import com.example.messaging.LocalMessageStyleConverter
 import com.example.messaging.MessageFollowUpAction
 import com.example.messaging.MessageOutputStyle
 import com.example.messaging.SocialMessageDispatchRequest
 import com.example.messaging.SocialPlatform
+import com.example.messaging.WhatsAppMediaAction
+import com.example.messaging.WhatsAppMediaCandidate
+import com.example.messaging.WhatsAppMediaType
+import com.example.messaging.WhatsAppStatusAction
 import com.example.security.AndroidKeystoreCryptoEngine
 import com.example.security.SecuritySelfTestResult
+import com.example.security.VoiceLockGateDecision
+import com.example.security.VoiceLockPreset
+import com.example.security.VoiceLockSecurityEngine
 import com.example.service.NexusAssistantService
+import com.example.voice.AcousticCaptureResult
 import com.example.voice.DesiredToggleState
 import com.example.voice.DetectedLanguage
 import com.example.voice.IntentAnalysis
@@ -60,7 +79,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+private val VOICELOCK_ENROLLMENT_PHRASES = listOf(
+    "Hey Nexus, verify my voice now",
+    "Mera naam aur aawaz sirf mere liye hai",
+    "Open WhatsApp and check updates",
+    "Aaj ka schedule aur messages dikhao"
+)
 
 data class PermissionSnapshot(
     val micGranted: Boolean = false,
@@ -68,22 +96,40 @@ data class PermissionSnapshot(
     val callGranted: Boolean = false,
     val cameraGranted: Boolean = false,
     val overlayGranted: Boolean = false,
-    val backgroundServiceActive: Boolean = false
+    val backgroundServiceActive: Boolean = false,
+    val accessibilityConnected: Boolean = false
 )
 
 data class VoiceEnrollmentState(
     val isCapturing: Boolean = false,
     val stepIndex: Int = 0,
+    val totalSteps: Int = VOICELOCK_ENROLLMENT_PHRASES.size,
+    val currentPrompt: String = VOICELOCK_ENROLLMENT_PHRASES.first(),
     val liveRms: Float = 0f,
-    val statusMessage: String = "Tap Record to enroll 3 short voice samples locally."
+    val lastSampleQuality: String? = null,
+    val statusMessage: String = "Speak 4 short natural phrases to create your encrypted local VoiceLock profile."
 )
 
 data class SpeakerAuthStatus(
     val isVerifying: Boolean = false,
     val isSessionUnlocked: Boolean = true,
     val lastSimilarityPercent: Int? = null,
+    val lastLivenessPercent: Int? = null,
+    val lastGateDecision: VoiceLockGateDecision? = null,
     val liveRms: Float = 0f,
     val message: String = "Owner verification unlocked"
+)
+
+data class PendingStepUpCommand(
+    val rawText: String,
+    val command: NexusCommand,
+    val confidence: Float,
+    val spokenOverride: String?,
+    val sourceLabel: String,
+    val startedMs: Long,
+    val fromVoice: Boolean,
+    val asrConfidence: Float,
+    val preGate: VoiceLockGateDecision
 )
 
 data class PendingMessageDraftMeta(
@@ -119,7 +165,22 @@ data class LastExecutionCard(
     val confidencePercent: Int? = null,
     val latencyMs: Long? = null,
     val sourceLabel: String = "Local NLU",
+    val voiceLockDecision: VoiceLockGateDecision? = null,
     val timestampMillis: Long = System.currentTimeMillis()
+)
+
+data class ActiveWhatsAppMediaUi(
+    val activeItem: WhatsAppMediaCandidate? = null,
+    val activeThumbnail: ImageBitmap? = null,
+    val candidateMatches: List<WhatsAppMediaCandidate> = emptyList(),
+    val matchThumbnails: Map<String, ImageBitmap> = emptyMap(),
+    val title: String = "",
+    val subtitle: String = "",
+    val folderLinked: Boolean = false,
+    val suggestedChatContact: Pair<String, String>? = null,
+    val pendingPostPickAction: WhatsAppMediaAction? = null,
+    val pendingShareTargetName: String? = null,
+    val isWorking: Boolean = false
 )
 
 class NexusViewModel(application: Application) : AndroidViewModel(application) {
@@ -145,6 +206,15 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _speechFallbackEvents = MutableSharedFlow<Intent>(extraBufferCapacity = 1)
     val speechFallbackEvents: SharedFlow<Intent> = _speechFallbackEvents.asSharedFlow()
+
+    private val _photoPickerEvents = MutableSharedFlow<WhatsAppMediaType>(extraBufferCapacity = 1)
+    val photoPickerEvents: SharedFlow<WhatsAppMediaType> = _photoPickerEvents.asSharedFlow()
+
+    private val _folderPickerEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val folderPickerEvents: SharedFlow<Unit> = _folderPickerEvents.asSharedFlow()
+
+    private val _deviceStepUpEvents = MutableSharedFlow<PendingStepUpCommand>(extraBufferCapacity = 1)
+    val deviceStepUpEvents: SharedFlow<PendingStepUpCommand> = _deviceStepUpEvents.asSharedFlow()
 
     private val speechEngine = NexusSpeechEngine(
         context = application,
@@ -228,11 +298,33 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     private val _installedMessagingPlatforms = MutableStateFlow<Map<SocialPlatform, String?>>(emptyMap())
     val installedMessagingPlatforms: StateFlow<Map<SocialPlatform, String?>> = _installedMessagingPlatforms.asStateFlow()
 
+    private val _whatsappMediaState = MutableStateFlow(ActiveWhatsAppMediaUi())
+    val whatsappMediaState: StateFlow<ActiveWhatsAppMediaUi> = _whatsappMediaState.asStateFlow()
+
+    val contextManager = NexusContextManager()
+
+    private val _isInternetAvailable = MutableStateFlow(checkInternetOnline())
+    val isInternetAvailable: StateFlow<Boolean> = _isInternetAvailable.asStateFlow()
+
+    private val _contextDashboard = MutableStateFlow(ContextDashboardUiState())
+    val contextDashboard: StateFlow<ContextDashboardUiState> = _contextDashboard.asStateFlow()
+
     private var hasInitializedEditLock = false
     private val enrollmentSamples = mutableListOf<FloatArray>()
-    private var conversationContext = ConversationContextSnapshot()
+    private val commandPipelineMutex = Mutex()
+    private var lastProcessedUtteranceKey: String? = null
+    private var lastProcessedUtteranceTimeMs: Long = 0L
+    private var processingStatusLabel: String = "Ready"
+    private var currentCommandLabel: String = "None"
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var hasExplicitLiveScanUnlock: Boolean = false
+    private var pendingStepUpCommand: PendingStepUpCommand? = null
     @Volatile
     private var isDispatchingPending = false
+    @Volatile
+    private var isHandlingMediaAction = false
+    private var lastMediaActionKey: String? = null
+    private var lastMediaActionTimeMs: Long = 0L
     private var lastAutoDispatchKey: String? = null
     private var lastAutoDispatchTimeMs: Long = 0L
 
@@ -267,13 +359,17 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 if (cfg.ownerVoiceLockEnabled && hasProfile && _speakerAuth.value.lastSimilarityPercent == null) {
                     _speakerAuth.value = _speakerAuth.value.copy(
                         isSessionUnlocked = false,
-                        message = "Owner Voice Lock active — verify voiceprint to unlock."
+                        message = "VoiceLock armed — live speaker verification active"
                     )
                 } else if (!cfg.ownerVoiceLockEnabled) {
                     _speakerAuth.value = _speakerAuth.value.copy(
                         isSessionUnlocked = true,
                         message = "Open command mode"
                     )
+                }
+                val folderValid = deviceController.whatsappMediaManager.hasValidLinkedMediaFolder(cfg.whatsappMediaFolderUri)
+                if (_whatsappMediaState.value.folderLinked != folderValid) {
+                    _whatsappMediaState.value = _whatsappMediaState.value.copy(folderLinked = folderValid)
                 }
                 if (!hasInitializedEditLock) {
                     hasInitializedEditLock = true
@@ -295,6 +391,57 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 _permissions.value = _permissions.value.copy(backgroundServiceActive = running)
             }
         }
+
+        viewModelScope.launch {
+            NexusAccessibilityService.isConnectedFlow.collect { connected ->
+                _permissions.value = _permissions.value.copy(accessibilityConnected = connected)
+                refreshContextDashboard()
+            }
+        }
+
+        viewModelScope.launch {
+            NexusAccessibilityService.screenContextFlow.collect { snap ->
+                val cfg = settings.value
+                val voiceLockUnlocked = !cfg.ownerVoiceLockEnabled || _speakerAuth.value.isSessionUnlocked
+                if (NexusAccessibilityService.isConnected() && voiceLockUnlocked) {
+                    val pkg = snap.foregroundPackage
+                    val isPermittedOrUtility = pkg != null && (
+                        pkg in permittedApps.value ||
+                            pkg in setOf(
+                                "com.android.settings",
+                                "com.android.systemui",
+                                "com.android.chrome",
+                                "com.google.android.googlequicksearchbox",
+                                "org.mozilla.firefox",
+                                "com.microsoft.emmx",
+                                "com.sec.android.app.sbrowser"
+                            )
+                        )
+                    if (isPermittedOrUtility) {
+                        contextManager.updateFromAccessibility(snap)
+                        refreshContextDashboard()
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            speechState.collect {
+                refreshContextDashboard()
+            }
+        }
+
+        registerConnectivityMonitor()
+        refreshContextDashboard()
+
+        viewModelScope.launch {
+            NexusAssistantService.screenLockedTimestamp.collect { ts ->
+                if (ts > 0L) {
+                    lockVoiceSession()
+                    lockEditSession()
+                }
+            }
+        }
     }
 
     fun refreshSystemSnapshot() {
@@ -305,7 +452,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             callGranted = deviceController.hasPermission(Manifest.permission.CALL_PHONE),
             cameraGranted = deviceController.hasPermission(Manifest.permission.CAMERA),
             overlayGranted = Settings.canDrawOverlays(ctx),
-            backgroundServiceActive = NexusAssistantService.isServiceRunning.value
+            backgroundServiceActive = NexusAssistantService.isServiceRunning.value,
+            accessibilityConnected = NexusAccessibilityService.isConnected()
         )
         if (NexusAssistantService.isServiceRunning.value && Settings.canDrawOverlays(ctx)) {
             runCatching { NexusAssistantService.refreshOverlay(ctx) }
@@ -405,7 +553,11 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 _permissions.value = _permissions.value.copy(backgroundServiceActive = true)
             }
         }
-        speechEngine.startListening(settings.value.speechLanguageCode)
+        val armParallelTap = settings.value.ownerVoiceLockEnabled && ownerProfile.value != null
+        speechEngine.startListening(
+            languagePref = settings.value.speechLanguageCode,
+            enableParallelVoiceLockTap = armParallelTap
+        )
     }
 
     fun onSpeechFallbackResult(matches: List<String>?) {
@@ -419,7 +571,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             bestText = trimmed,
             alternatives = listOf(trimmed),
             asrConfidence = 1.0f,
-            fromVoice = false
+            fromVoice = false,
+            liveCapture = null
         )
     }
 
@@ -428,7 +581,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             bestText = outcome.bestText,
             alternatives = outcome.alternatives,
             asrConfidence = outcome.confidence,
-            fromVoice = true
+            fromVoice = true,
+            liveCapture = outcome.liveAcousticCapture
         )
     }
 
@@ -436,289 +590,448 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         bestText: String,
         alternatives: List<String>,
         asrConfidence: Float,
-        fromVoice: Boolean
+        fromVoice: Boolean,
+        liveCapture: AcousticCaptureResult? = null
     ) {
         val trimmed = bestText.trim()
         if (trimmed.isEmpty()) return
 
         viewModelScope.launch {
-            val startedMs = System.currentTimeMillis()
-            val cfg = settings.value
-
-            // Check owner voice lock first
-            if (cfg.ownerVoiceLockEnabled && ownerProfile.value != null && !_speakerAuth.value.isSessionUnlocked) {
-                val blockedResult = ExecutionResult(
-                    success = false,
-                    title = "Blocked by Owner Voice Lock",
-                    detail = "Verify your voiceprint before executing commands."
+            commandPipelineMutex.withLock {
+                val nowMs = System.currentTimeMillis()
+                val normalizedLower = trimmed.lowercase()
+                val isRapidStepCommand = normalizedLower in setOf(
+                    "next", "next one", "previous", "previous one", "agla", "pichla",
+                    "volume up", "volume down"
                 )
-                _lastExecution.value = LastExecutionCard(
-                    commandText = trimmed,
-                    intentLabel = "Owner Lock",
-                    language = DetectedLanguage.ENGLISH,
-                    wakeWordMatched = false,
-                    result = blockedResult,
-                    sourceLabel = "Security Guard"
-                )
-                speechEngine.updatePhase(VoicePipelinePhase.ERROR, blockedResult.title)
-                speakShortFeedback("Voice lock active. Verify your voiceprint first.", DetectedLanguage.ENGLISH)
-                return@launch
-            }
-
-            // Step 1: Fast local NLU + LRU cache lookup on background worker so UI stays 100% non-blocking
-            var sourceLabel = "Local NLU"
-            val hadPendingConfirmation = _pendingConfirmation.value != null
-            val analysis: IntentAnalysis = withContext(Dispatchers.Default) {
-                val cached = if (!hadPendingConfirmation) commandCache.get(trimmed, cfg.wakeWord) else null
-                if (cached != null) {
-                    sourceLabel = "Instant Cache"
-                    cached
-                } else {
-                    var bestAnalysis = NexusIntentParser.analyze(
-                        rawInput = trimmed,
-                        customWakeWord = cfg.wakeWord,
-                        context = conversationContext,
-                        asrConfidence = asrConfidence
-                    )
-                    // N-best ASR alternative fallback: check secondary ASR hypotheses if primary was uncertain
-                    if (alternatives.size > 1 && (bestAnalysis.shouldConsultAi || bestAnalysis.command is NexusCommand.Unknown)) {
-                        for (alt in alternatives.drop(1)) {
-                            val altAnalysis = NexusIntentParser.analyze(
-                                rawInput = alt,
-                                customWakeWord = cfg.wakeWord,
-                                context = conversationContext,
-                                asrConfidence = asrConfidence
-                            )
-                            if (!altAnalysis.shouldConsultAi && altAnalysis.confidence >= 0.85f) {
-                                bestAnalysis = altAnalysis
-                                sourceLabel = "N-Best ASR"
-                                break
-                            }
-                        }
-                    }
-                    if (!hadPendingConfirmation) {
-                        commandCache.put(trimmed, cfg.wakeWord, bestAnalysis)
-                    }
-                    bestAnalysis
+                val dedupWindowMs = if (isRapidStepCommand) 450L else 1200L
+                val dedupKey = "${fromVoice}|$normalizedLower"
+                if (_pendingConfirmation.value == null &&
+                    lastProcessedUtteranceKey == dedupKey &&
+                    (nowMs - lastProcessedUtteranceTimeMs) < dedupWindowMs
+                ) {
+                    return@withLock
                 }
-            }
+                lastProcessedUtteranceKey = dedupKey
+                lastProcessedUtteranceTimeMs = nowMs
 
-            // Step 2: Handle Confirmation, Cancellation, Contact Disambiguation, & Messaging Follow-ups
-            val pending = _pendingConfirmation.value
-            if (pending != null) {
-                val draft = pending.messageDraft
-                if (draft != null) {
-                    when (val cmd = analysis.command) {
-                        is NexusCommand.CancelAction -> {
-                            cancelPendingAction()
-                            return@launch
-                        }
-                        is NexusCommand.ConfirmAction -> {
-                            if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
-                                speakShortFeedback(
-                                    "Say the message you want to prepare for ${draft.selectedContactName} first.",
-                                    pending.language
+                currentCommandLabel = trimmed
+                processingStatusLabel = "Verifying Security"
+                refreshContextDashboard()
+
+                val startedMs = nowMs
+                val cfg = settings.value
+                val profile = ownerProfile.value ?: repository.getOwnerProfileSync()
+                val detectedLang = if (trimmed.any { it in '\u0900'..'\u097F' }) {
+                    DetectedLanguage.HINDI
+                } else {
+                    DetectedLanguage.HINGLISH
+                }
+
+                // Layers 1-3: Speaker identity + Anti-spoofing + ASR confidence BEFORE parsing or Gemini AI
+                if (cfg.ownerVoiceLockEnabled && fromVoice) {
+                    speechEngine.updatePhase(VoicePipelinePhase.VERIFYING_SPEAKER)
+                }
+
+                val activePreset = if (cfg.voiceLockStrictMode) VoiceLockPreset.STRICT else VoiceLockPreset.BALANCED
+                val preGate = withContext(Dispatchers.Default) {
+                    VoiceLockSecurityEngine.evaluatePreParseSecurity(
+                        voiceLockEnabled = cfg.ownerVoiceLockEnabled,
+                        enrolledProfile = profile,
+                        liveCapture = liveCapture,
+                        asrConfidence = asrConfidence,
+                        preset = activePreset,
+                        configuredThreshold = cfg.voiceMatchThreshold,
+                        sessionAlreadyVerified = if (fromVoice) {
+                            hasExplicitLiveScanUnlock && _speakerAuth.value.isSessionUnlocked
+                        } else {
+                            _speakerAuth.value.isSessionUnlocked || _isEditSessionUnlocked.value
+                        },
+                        fromVoice = fromVoice,
+                        language = detectedLang,
+                        allowVerifiedSessionOnHardwareContention = hasExplicitLiveScanUnlock
+                    )
+                }
+
+                if (cfg.ownerVoiceLockEnabled) {
+                    val simPct = preGate.speakerSimilarity?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                        ?: _speakerAuth.value.lastSimilarityPercent
+                    val livPct = preGate.antiSpoof?.livenessScore?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                        ?: _speakerAuth.value.lastLivenessPercent
+                    _speakerAuth.value = _speakerAuth.value.copy(
+                        isSessionUnlocked = preGate.authorized,
+                        lastSimilarityPercent = simPct,
+                        lastLivenessPercent = livPct,
+                        lastGateDecision = preGate,
+                        message = preGate.userMessage
+                    )
+                }
+
+                if (!preGate.authorized) {
+                    val failedLabel = preGate.failedLayer?.label ?: "VoiceLock Guard"
+                    contextManager.resetOnSecurityBoundary("Blocked by $failedLabel")
+                    processingStatusLabel = "Blocked ($failedLabel)"
+                    refreshContextDashboard()
+                    val rejectedResult = ExecutionResult(
+                        success = false,
+                        title = "Blocked by $failedLabel",
+                        detail = preGate.userMessage
+                    )
+                    _lastExecution.value = LastExecutionCard(
+                        commandText = trimmed,
+                        intentLabel = "VoiceLock • $failedLabel",
+                        language = detectedLang,
+                        wakeWordMatched = false,
+                        result = rejectedResult,
+                        confidencePercent = (asrConfidence * 100).toInt().coerceIn(0, 100),
+                        latencyMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L),
+                        sourceLabel = "VoiceLock Guard",
+                        voiceLockDecision = preGate
+                    )
+                    speechEngine.updatePhase(VoicePipelinePhase.REJECTED, preGate.userMessage)
+                    speakShortFeedback(preGate.spokenMessage, detectedLang)
+                    viewModelScope.launch(Dispatchers.IO) {
+                        repository.logEncryptedAudit(
+                            commandText = trimmed,
+                            intentSummary = "Blocked ($failedLabel)",
+                            outcome = preGate.userMessage,
+                            ownerVerified = false
+                        )
+                    }
+                    return@withLock
+                }
+
+                // Step 1: Refresh permitted screen context (if accessibility active) + local NLU & ContextResolver
+                if (NexusAccessibilityService.isConnected()) {
+                    NexusAccessibilityService.getActiveInstance()
+                        ?.capturePermittedScreenContext(permittedApps.value)
+                        ?.let { contextManager.updateFromAccessibility(it) }
+                }
+
+                speechEngine.updatePhase(VoicePipelinePhase.UNDERSTANDING)
+                processingStatusLabel = "Resolving Context & Intent"
+                refreshContextDashboard()
+
+                var sourceLabel = "Local NLU"
+                val hadPendingConfirmation = _pendingConfirmation.value != null
+                val contextSnap = contextManager.snapshot()
+                var analysis: IntentAnalysis = withContext(Dispatchers.Default) {
+                    val cached = if (!hadPendingConfirmation) commandCache.get(trimmed, cfg.wakeWord) else null
+                    if (cached != null) {
+                        sourceLabel = "Instant Cache"
+                        cached
+                    } else {
+                        var bestAnalysis = NexusIntentParser.analyze(
+                            rawInput = trimmed,
+                            customWakeWord = cfg.wakeWord,
+                            context = contextSnap,
+                            asrConfidence = asrConfidence
+                        )
+                        // N-best ASR alternative fallback: check secondary ASR hypotheses if primary was uncertain
+                        if (alternatives.size > 1 && (bestAnalysis.shouldConsultAi || bestAnalysis.command is NexusCommand.Unknown)) {
+                            for (alt in alternatives.drop(1)) {
+                                val altAnalysis = NexusIntentParser.analyze(
+                                    rawInput = alt,
+                                    customWakeWord = cfg.wakeWord,
+                                    context = contextSnap,
+                                    asrConfidence = asrConfidence
                                 )
-                            } else {
-                                confirmPendingAction()
+                                if (!altAnalysis.shouldConsultAi && altAnalysis.confidence >= 0.85f) {
+                                    bestAnalysis = altAnalysis
+                                    sourceLabel = "N-Best ASR"
+                                    break
+                                }
                             }
-                            return@launch
                         }
-                        is NexusCommand.MessageFollowUp -> {
-                            when (cmd.action) {
-                                MessageFollowUpAction.CHANGE_MESSAGE -> requestDraftRedictate()
-                                MessageFollowUpAction.MAKE_HINGLISH -> changeDraftStyle(MessageOutputStyle.HINGLISH)
-                                MessageFollowUpAction.MAKE_ENGLISH -> changeDraftStyle(MessageOutputStyle.ENGLISH)
-                                MessageFollowUpAction.MAKE_HINDI -> changeDraftStyle(MessageOutputStyle.HINDI)
-                                MessageFollowUpAction.MAKE_SHORTER -> shortenDraftMessage()
-                                MessageFollowUpAction.SEND_IT -> {
-                                    if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
-                                        speakShortFeedback(
-                                            "Say the message text first before opening ${draft.platform.displayName}.",
-                                            pending.language
-                                        )
-                                    } else {
-                                        confirmPendingAction()
+                        if (!hadPendingConfirmation) {
+                            commandCache.put(trimmed, cfg.wakeWord, bestAnalysis)
+                        }
+                        bestAnalysis
+                    }
+                }
+
+                // Resolve REPEAT_LAST_TASK / CONTINUE_TASK cleanly from temporary conversation history
+                val currentCmd = analysis.command
+                if (currentCmd is NexusCommand.ContextualAction &&
+                    (currentCmd.action == ContextualActionType.REPEAT_LAST_TASK ||
+                        currentCmd.action == ContextualActionType.CONTINUE_TASK)
+                ) {
+                    val prevUtterance = currentCmd.inputText ?: contextManager.getLastCommandText()
+                    if (!prevUtterance.isNullOrBlank() && !prevUtterance.equals(trimmed, ignoreCase = true)) {
+                        analysis = NexusIntentParser.analyze(
+                            rawInput = prevUtterance,
+                            customWakeWord = cfg.wakeWord,
+                            context = contextSnap,
+                            asrConfidence = asrConfidence
+                        )
+                        sourceLabel = "Context Repeat"
+                    }
+                }
+
+                // Step 2: Handle Confirmation, Cancellation, Contact Disambiguation, & Messaging Follow-ups
+                val pending = _pendingConfirmation.value
+                if (pending != null) {
+                    val draft = pending.messageDraft
+                    if (draft != null) {
+                        when (val cmd = analysis.command) {
+                            is NexusCommand.CancelAction -> {
+                                cancelPendingAction()
+                                return@withLock
+                            }
+                            is NexusCommand.ConfirmAction -> {
+                                if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
+                                    speakShortFeedback(
+                                        "Say the message you want to prepare for ${draft.selectedContactName} first.",
+                                        pending.language
+                                    )
+                                } else {
+                                    confirmPendingAction()
+                                }
+                                return@withLock
+                            }
+                            is NexusCommand.MessageFollowUp -> {
+                                when (cmd.action) {
+                                    MessageFollowUpAction.CHANGE_MESSAGE -> requestDraftRedictate()
+                                    MessageFollowUpAction.MAKE_HINGLISH -> changeDraftStyle(MessageOutputStyle.HINGLISH)
+                                    MessageFollowUpAction.MAKE_ENGLISH -> changeDraftStyle(MessageOutputStyle.ENGLISH)
+                                    MessageFollowUpAction.MAKE_HINDI -> changeDraftStyle(MessageOutputStyle.HINDI)
+                                    MessageFollowUpAction.MAKE_SHORTER -> shortenDraftMessage()
+                                    MessageFollowUpAction.SEND_IT -> {
+                                        if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
+                                            speakShortFeedback(
+                                                "Say the message text first before opening ${draft.platform.displayName}.",
+                                                pending.language
+                                            )
+                                        } else {
+                                            confirmPendingAction()
+                                        }
+                                    }
+                                    MessageFollowUpAction.CANCEL -> cancelPendingAction()
+                                }
+                                return@withLock
+                            }
+                            else -> {
+                                if (pending.candidates.size > 1) {
+                                    val spokenLower = cmd.strippedText.lowercase()
+                                    val matchedCandidate = pending.candidates.firstOrNull { (name, _) ->
+                                        name.lowercase() == spokenLower ||
+                                            name.lowercase().contains(spokenLower) ||
+                                            spokenLower.contains(name.lowercase())
+                                    }
+                                    if (matchedCandidate != null) {
+                                        selectAmbiguousContact(matchedCandidate.first, matchedCandidate.second)
+                                        return@withLock
                                     }
                                 }
-                                MessageFollowUpAction.CANCEL -> cancelPendingAction()
-                            }
-                            return@launch
-                        }
-                        else -> {
-                            if (pending.candidates.size > 1) {
-                                val spokenLower = cmd.strippedText.lowercase()
-                                val matchedCandidate = pending.candidates.firstOrNull { (name, _) ->
-                                    name.lowercase() == spokenLower ||
-                                        name.lowercase().contains(spokenLower) ||
-                                        spokenLower.contains(name.lowercase())
+                                val isUnrelatedExplicitIntent = cmd is NexusCommand.CallContact ||
+                                    cmd is NexusCommand.OpenApp ||
+                                    cmd is NexusCommand.SystemControl ||
+                                    cmd is NexusCommand.LegalBlocked ||
+                                    cmd is NexusCommand.GoogleSearch ||
+                                    cmd is NexusCommand.YouTubeSearch ||
+                                    cmd is NexusCommand.NavigateMaps ||
+                                    cmd is NexusCommand.SetAlarmOrTimer ||
+                                    cmd is NexusCommand.OpenCamera ||
+                                    cmd is NexusCommand.WhatsAppMessage ||
+                                    cmd is NexusCommand.MessageDraftNeeded ||
+                                    cmd is NexusCommand.SensitiveActionRequest
+                                if (draft.awaitingDictationForBody && !isUnrelatedExplicitIntent) {
+                                    applyDictatedBodyToPendingDraft(trimmed, startedMs)
+                                    return@withLock
                                 }
-                                if (matchedCandidate != null) {
-                                    selectAmbiguousContact(matchedCandidate.first, matchedCandidate.second)
-                                    return@launch
-                                }
+                                _pendingConfirmation.value = null
                             }
-                            val isUnrelatedExplicitIntent = cmd is NexusCommand.CallContact ||
-                                cmd is NexusCommand.OpenApp ||
-                                cmd is NexusCommand.SystemControl ||
-                                cmd is NexusCommand.LegalBlocked ||
-                                cmd is NexusCommand.GoogleSearch ||
-                                cmd is NexusCommand.YouTubeSearch ||
-                                cmd is NexusCommand.NavigateMaps ||
-                                cmd is NexusCommand.SetAlarmOrTimer ||
-                                cmd is NexusCommand.OpenCamera ||
-                                cmd is NexusCommand.WhatsAppMessage ||
-                                cmd is NexusCommand.MessageDraftNeeded
-                            if (draft.awaitingDictationForBody && !isUnrelatedExplicitIntent) {
-                                applyDictatedBodyToPendingDraft(trimmed, startedMs)
-                                return@launch
-                            }
-                            _pendingConfirmation.value = null
                         }
-                    }
-                } else {
-                    when (val cmd = analysis.command) {
-                        is NexusCommand.ConfirmAction -> {
-                            confirmPendingAction()
-                            return@launch
-                        }
-                        is NexusCommand.CancelAction -> {
-                            cancelPendingAction()
-                            return@launch
-                        }
-                        is NexusCommand.MessageFollowUp -> {
-                            if (cmd.action == MessageFollowUpAction.CANCEL) {
-                                cancelPendingAction()
-                                return@launch
-                            } else if (cmd.action == MessageFollowUpAction.SEND_IT) {
-                                confirmPendingAction()
-                                return@launch
-                            }
-                            _pendingConfirmation.value = null
-                        }
-                        else -> {
-                            if (pending.candidates.isNotEmpty()) {
-                                val spokenLower = cmd.strippedText.lowercase()
-                                val matchedCandidate = pending.candidates.firstOrNull { (name, _) ->
-                                    name.lowercase() == spokenLower ||
-                                        name.lowercase().contains(spokenLower) ||
-                                        spokenLower.contains(name.lowercase())
-                                }
-                                if (matchedCandidate != null) {
-                                    selectAmbiguousContact(matchedCandidate.first, matchedCandidate.second)
-                                    return@launch
-                                }
-                            }
-                            _pendingConfirmation.value = null
-                        }
-                    }
-                }
-            }
-
-            // Step 3: Low-confidence safety gate for voice calls & messages
-            val isSensitive = analysis.command is NexusCommand.CallContact ||
-                analysis.command is NexusCommand.WhatsAppMessage
-            val requiredVoiceConfidence = if (cfg.autoSendMessagesEnabled && analysis.command is NexusCommand.WhatsAppMessage) {
-                0.62f
-            } else {
-                0.48f
-            }
-            if (fromVoice && asrConfidence < requiredVoiceConfidence && isSensitive) {
-                val msg = if (analysis.command.language == DetectedLanguage.ENGLISH) {
-                    if (cfg.autoSendMessagesEnabled && analysis.command is NexusCommand.WhatsAppMessage) {
-                        "Speech wasn't clear enough to send automatically. Please repeat your command."
                     } else {
-                        "Didn't hear that clearly enough for a call or message. Please repeat."
+                        when (val cmd = analysis.command) {
+                            is NexusCommand.ConfirmAction -> {
+                                confirmPendingAction()
+                                return@withLock
+                            }
+                            is NexusCommand.CancelAction -> {
+                                cancelPendingAction()
+                                return@withLock
+                            }
+                            is NexusCommand.MessageFollowUp -> {
+                                if (cmd.action == MessageFollowUpAction.CANCEL) {
+                                    cancelPendingAction()
+                                    return@withLock
+                                } else if (cmd.action == MessageFollowUpAction.SEND_IT) {
+                                    confirmPendingAction()
+                                    return@withLock
+                                }
+                                _pendingConfirmation.value = null
+                            }
+                            else -> {
+                                if (pending.candidates.isNotEmpty()) {
+                                    val spokenLower = cmd.strippedText.lowercase()
+                                    val matchedCandidate = pending.candidates.firstOrNull { (name, _) ->
+                                        name.lowercase() == spokenLower ||
+                                            name.lowercase().contains(spokenLower) ||
+                                            spokenLower.contains(name.lowercase())
+                                    }
+                                    if (matchedCandidate != null) {
+                                        selectAmbiguousContact(matchedCandidate.first, matchedCandidate.second)
+                                        return@withLock
+                                    }
+                                }
+                                _pendingConfirmation.value = null
+                            }
+                        }
                     }
-                } else {
-                    "आवाज़ साफ नहीं आई। कृपया कमांड दोबारा बोलें।"
                 }
-                speechEngine.updatePhase(VoicePipelinePhase.ERROR, msg)
-                _lastExecution.value = LastExecutionCard(
-                    commandText = trimmed,
-                    intentLabel = "Low Confidence Guard",
-                    language = analysis.command.language,
-                    wakeWordMatched = analysis.command.wakeWordMatched,
-                    result = ExecutionResult(false, "Please repeat clearly", msg),
-                    confidencePercent = (asrConfidence * 100).toInt(),
-                    latencyMs = System.currentTimeMillis() - startedMs,
-                    sourceLabel = "Safety Guard"
+
+                // Step 3: Consult Gemini via Firebase AI Logic ONLY AFTER VoiceLock pre-parse passed AND online
+                if (analysis.shouldConsultAi) {
+                    if (!_isInternetAvailable.value) {
+                        val offlineCmd = if (analysis.confidence < 0.60f || analysis.ambiguityStatus != AmbiguityStatus.CLEAR) {
+                            NexusCommand.ClarificationNeeded(
+                                rawText = trimmed,
+                                strippedText = analysis.command.strippedText,
+                                language = analysis.command.language,
+                                wakeWordMatched = analysis.command.wakeWordMatched,
+                                prompt = if (analysis.command.language == DetectedLanguage.ENGLISH) {
+                                    "You're offline. Please speak a clear local command (e.g. Call, Message, Brightness, Open app)."
+                                } else {
+                                    "Abhi internet nahi hai. Kripya saaf local command bolen."
+                                }
+                            )
+                        } else {
+                            analysis.command
+                        }
+                        dispatchResolvedCommand(
+                            rawText = trimmed,
+                            command = offlineCmd,
+                            confidence = analysis.confidence,
+                            requiresConfirmation = false,
+                            spokenOverride = null,
+                            sourceLabel = "Offline Mode",
+                            startedMs = startedMs,
+                            fromVoice = fromVoice,
+                            asrConfidence = asrConfidence,
+                            preGate = preGate,
+                            stepUpVerified = false
+                        )
+                        return@withLock
+                    }
+
+                    speechEngine.updatePhase(VoicePipelinePhase.UNDERSTANDING)
+                    processingStatusLabel = "Consulting Gemini Fallback"
+                    refreshContextDashboard()
+                    val aiOutcome = withContext(Dispatchers.IO) {
+                        aiRepository.interpretComplexCommand(
+                            utterance = trimmed,
+                            alternatives = alternatives,
+                            contextSnapshot = contextSnap,
+                            sampleAppNames = deviceController.getCachedAppNames(),
+                            sampleContactNames = deviceController.getCachedContactNames()
+                        )
+                    }
+                    when (aiOutcome) {
+                        is AiInterpretationOutcome.Success -> {
+                            val mappedCmd = mapAiInterpretationToCommand(
+                                raw = trimmed,
+                                lang = analysis.command.language,
+                                wakeMatched = analysis.command.wakeWordMatched,
+                                ai = aiOutcome.interpretation
+                            )
+                            val aiSensitive = aiOutcome.interpretation.needsConfirmation ||
+                                mappedCmd is NexusCommand.CallContact ||
+                                mappedCmd is NexusCommand.WhatsAppMessage
+                            dispatchResolvedCommand(
+                                rawText = trimmed,
+                                command = mappedCmd,
+                                confidence = aiOutcome.interpretation.confidence.toFloat(),
+                                requiresConfirmation = aiSensitive,
+                                spokenOverride = aiOutcome.interpretation.spokenReply,
+                                sourceLabel = "Gemini AI",
+                                startedMs = startedMs,
+                                fromVoice = fromVoice,
+                                asrConfidence = asrConfidence,
+                                preGate = preGate,
+                                stepUpVerified = false
+                            )
+                            return@withLock
+                        }
+                        is AiInterpretationOutcome.Error -> {
+                            val fallbackSource = if (aiOutcome.isAppCheckOrAuthError) {
+                                "Local Fallback (AI Auth)"
+                            } else {
+                                "Local Fallback"
+                            }
+                            dispatchResolvedCommand(
+                                rawText = trimmed,
+                                command = analysis.command,
+                                confidence = analysis.confidence,
+                                requiresConfirmation = analysis.requiresConfirmation,
+                                spokenOverride = null,
+                                sourceLabel = fallbackSource,
+                                startedMs = startedMs,
+                                fromVoice = fromVoice,
+                                asrConfidence = asrConfidence,
+                                preGate = preGate,
+                                stepUpVerified = false
+                            )
+                            return@withLock
+                        }
+                    }
+                }
+
+                // Step 4: Execute deterministic local command through Layers 4 & 5
+                dispatchResolvedCommand(
+                    rawText = trimmed,
+                    command = analysis.command,
+                    confidence = analysis.confidence,
+                    requiresConfirmation = analysis.requiresConfirmation,
+                    spokenOverride = null,
+                    sourceLabel = sourceLabel,
+                    startedMs = startedMs,
+                    fromVoice = fromVoice,
+                    asrConfidence = asrConfidence,
+                    preGate = preGate,
+                    stepUpVerified = false
                 )
-                speakShortFeedback(msg, analysis.command.language)
+            }
+        }
+    }
+
+    fun completeStepUpAuth(approved: Boolean) {
+        val pending = pendingStepUpCommand ?: return
+        pendingStepUpCommand = null
+        viewModelScope.launch {
+            if (!approved) {
+                val res = ExecutionResult(
+                    success = false,
+                    title = "Device verification cancelled",
+                    detail = "Phone Biometric/PIN confirmation was not completed. Sensitive action blocked."
+                )
+                finishExecution(
+                    rawText = pending.rawText,
+                    command = pending.command,
+                    result = res,
+                    confidence = pending.confidence,
+                    sourceLabel = "Step-Up Auth Guard",
+                    startedMs = pending.startedMs,
+                    spokenText = "Verification cancelled. Command not executed.",
+                    voiceLockDecision = pending.preGate
+                )
                 return@launch
             }
-
-            // Step 4: Consult Gemini via Firebase AI Logic ONLY for complex / ambiguous / conversational queries
-            if (analysis.shouldConsultAi) {
-                speechEngine.updatePhase(VoicePipelinePhase.PROCESSING)
-                val aiOutcome = withContext(Dispatchers.IO) {
-                    aiRepository.interpretComplexCommand(
-                        utterance = trimmed,
-                        alternatives = alternatives,
-                        contextSnapshot = conversationContext,
-                        sampleAppNames = deviceController.getCachedAppNames(),
-                        sampleContactNames = deviceController.getCachedContactNames()
-                    )
-                }
-                when (aiOutcome) {
-                    is AiInterpretationOutcome.Success -> {
-                        val mappedCmd = mapAiInterpretationToCommand(
-                            raw = trimmed,
-                            lang = analysis.command.language,
-                            wakeMatched = analysis.command.wakeWordMatched,
-                            ai = aiOutcome.interpretation
-                        )
-                        val aiSensitive = aiOutcome.interpretation.needsConfirmation ||
-                            mappedCmd is NexusCommand.CallContact ||
-                            mappedCmd is NexusCommand.WhatsAppMessage
-                        dispatchResolvedCommand(
-                            rawText = trimmed,
-                            command = mappedCmd,
-                            confidence = aiOutcome.interpretation.confidence.toFloat(),
-                            requiresConfirmation = aiSensitive,
-                            spokenOverride = aiOutcome.interpretation.spokenReply,
-                            sourceLabel = "Gemini AI",
-                            startedMs = startedMs,
-                            fromVoice = fromVoice,
-                            asrConfidence = asrConfidence
-                        )
-                        return@launch
-                    }
-                    is AiInterpretationOutcome.Error -> {
-                        // Graceful local fallback with transparent non-crashing note
-                        val fallbackSource = if (aiOutcome.isAppCheckOrAuthError) {
-                            "Local Fallback (AI Auth)"
-                        } else {
-                            "Local Fallback"
-                        }
-                        dispatchResolvedCommand(
-                            rawText = trimmed,
-                            command = analysis.command,
-                            confidence = analysis.confidence,
-                            requiresConfirmation = analysis.requiresConfirmation,
-                            spokenOverride = null,
-                            sourceLabel = fallbackSource,
-                            startedMs = startedMs,
-                            fromVoice = fromVoice,
-                            asrConfidence = asrConfidence
-                        )
-                        return@launch
-                    }
-                }
+            commandPipelineMutex.withLock {
+                dispatchResolvedCommand(
+                    rawText = pending.rawText,
+                    command = pending.command,
+                    confidence = pending.confidence,
+                    requiresConfirmation = false,
+                    spokenOverride = pending.spokenOverride,
+                    sourceLabel = "${pending.sourceLabel} • Device Verified",
+                    startedMs = pending.startedMs,
+                    fromVoice = pending.fromVoice,
+                    asrConfidence = pending.asrConfidence,
+                    preGate = pending.preGate,
+                    stepUpVerified = true
+                )
             }
-
-            // Step 5: Execute deterministic local command immediately (<2ms)
-            dispatchResolvedCommand(
-                rawText = trimmed,
-                command = analysis.command,
-                confidence = analysis.confidence,
-                requiresConfirmation = analysis.requiresConfirmation,
-                spokenOverride = null,
-                sourceLabel = sourceLabel,
-                startedMs = startedMs,
-                fromVoice = fromVoice,
-                asrConfidence = asrConfidence
-            )
         }
     }
 
@@ -731,14 +1044,72 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         sourceLabel: String,
         startedMs: Long,
         fromVoice: Boolean = false,
-        asrConfidence: Float = 1.0f
+        asrConfidence: Float = 1.0f,
+        preGate: VoiceLockGateDecision? = null,
+        stepUpVerified: Boolean = false
     ) {
+        // Layers 4 & 5: Intent validation + Sensitive permission/Biometric step-up check
+        val postGate = VoiceLockSecurityEngine.evaluatePostParseSecurity(
+            command = command,
+            asrConfidence = asrConfidence,
+            fromVoice = fromVoice,
+            preLayers = preGate?.layers.orEmpty(),
+            speakerSimilarity = preGate?.speakerSimilarity,
+            antiSpoof = preGate?.antiSpoof,
+            stepUpVerified = stepUpVerified,
+            deviceScreenLockAvailable = isDeviceScreenLockSet()
+        )
+
+        if (!postGate.authorized) {
+            if (postGate.requiresDeviceStepUp) {
+                val pendingReq = PendingStepUpCommand(
+                    rawText = rawText,
+                    command = command,
+                    confidence = confidence,
+                    spokenOverride = spokenOverride,
+                    sourceLabel = sourceLabel,
+                    startedMs = startedMs,
+                    fromVoice = fromVoice,
+                    asrConfidence = asrConfidence,
+                    preGate = postGate
+                )
+                pendingStepUpCommand = pendingReq
+                speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION, postGate.userMessage)
+                _speakerAuth.value = _speakerAuth.value.copy(
+                    lastGateDecision = postGate,
+                    message = postGate.userMessage
+                )
+                speakShortFeedback(postGate.spokenMessage, command.language)
+                _deviceStepUpEvents.tryEmit(pendingReq)
+                return
+            }
+
+            finishExecution(
+                rawText = rawText,
+                command = command,
+                result = ExecutionResult(
+                    success = false,
+                    title = "Blocked (${postGate.failedLayer?.label ?: "Security"})",
+                    detail = postGate.userMessage
+                ),
+                confidence = confidence,
+                sourceLabel = "Layer ${postGate.failedLayer?.layerNumber ?: 4} Guard",
+                startedMs = startedMs,
+                spokenText = postGate.spokenMessage.ifBlank { postGate.userMessage },
+                voiceLockDecision = postGate
+            )
+            return
+        }
+
+        _speakerAuth.value = _speakerAuth.value.copy(lastGateDecision = postGate)
+        speechEngine.updatePhase(VoicePipelinePhase.EXECUTING)
+
         // Pre-resolve contact ambiguity & safety confirmation for calls
         if (command is NexusCommand.CallContact) {
             val candidates = deviceController.findContactCandidates(command.contactQuery, contactAliases.value)
             if (candidates.isEmpty()) {
                 val noContactRes = deviceController.executeCommand(command, contactAliases.value, permittedApps.value)
-                finishExecution(rawText, command, noContactRes, confidence, sourceLabel, startedMs, noContactRes.title)
+                finishExecution(rawText, command, noContactRes, confidence, sourceLabel, startedMs, noContactRes.title, postGate)
                 return
             }
             if (candidates.size > 1) {
@@ -808,7 +1179,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     confidence = asrConfidence,
                     sourceLabel = "Safety Guard",
                     startedMs = startedMs,
-                    spokenText = msg
+                    spokenText = msg,
+                    voiceLockDecision = postGate
                 )
                 return
             }
@@ -827,6 +1199,59 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        if (command is NexusCommand.WhatsAppMediaCommand) {
+            handleWhatsAppMediaCommand(
+                rawText = rawText,
+                command = command,
+                confidence = confidence,
+                sourceLabel = sourceLabel,
+                startedMs = startedMs
+            )
+            return
+        }
+
+        if (command is NexusCommand.InstagramControl) {
+            val isDestructive = command.action == InstagramAction.UNFOLLOW_ACCOUNT ||
+                command.action == InstagramAction.RESTORE_ARCHIVED_POST
+            if (requiresConfirmation || (isDestructive && !isDeviceScreenLockSet() && !stepUpVerified)) {
+                val targetSuffix = command.targetQuery?.let { " ($it)" }.orEmpty()
+                val confirmText = if (command.language == DetectedLanguage.ENGLISH) {
+                    "Confirm ${command.action.label}$targetSuffix? Say yes or tap Confirm."
+                } else {
+                    "${command.action.label}$targetSuffix कन्फर्म करें? हाँ बोलें या Confirm दबाएँ।"
+                }
+                _pendingConfirmation.value = PendingConfirmationUi(
+                    command = command,
+                    summary = confirmText,
+                    language = command.language
+                )
+                speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
+                _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                speakShortFeedback(confirmText, command.language)
+                return
+            }
+            val (igResult, igCtx) = deviceController.executeInstagramControl(
+                command = command,
+                encryptedAliases = contactAliases.value,
+                permittedPackages = permittedApps.value
+            )
+            command.targetQuery?.takeIf { it.isNotBlank() }?.let {
+                contextManager.updateContactFocus(it, "Instagram")
+            }
+            finishExecution(
+                rawText = rawText,
+                command = command,
+                result = igResult,
+                confidence = confidence,
+                sourceLabel = sourceLabel,
+                startedMs = startedMs,
+                spokenText = spokenOverride ?: buildConciseFeedback(command, igResult),
+                voiceLockDecision = postGate,
+                instagramContextOverride = igCtx?.name
+            )
+            return
+        }
+
         val result = deviceController.executeCommand(
             command = command,
             encryptedAliases = contactAliases.value,
@@ -839,7 +1264,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             confidence = confidence,
             sourceLabel = sourceLabel,
             startedMs = startedMs,
-            spokenText = spokenOverride ?: buildConciseFeedback(command, result)
+            spokenText = spokenOverride ?: buildConciseFeedback(command, result),
+            voiceLockDecision = postGate
         )
     }
 
@@ -970,7 +1396,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         sourceLabel: String,
         startedMs: Long
     ) {
-        val candidates = deviceController.findContactCandidates(recipientQuery, contactAliases.value)
+        var candidates = deviceController.findContactCandidates(recipientQuery, contactAliases.value)
+        if (candidates.isEmpty() && platform == SocialPlatform.INSTAGRAM) {
+            candidates = InstagramTargetResolver.resolveAccountCandidates(
+                query = recipientQuery,
+                encryptedAliases = contactAliases.value,
+                phoneContacts = deviceController.getCachedContactPairs()
+            )
+        }
         val isInstalled = withContext(Dispatchers.IO) {
             deviceController.socialRouter.isPlatformAvailable(platform)
         }
@@ -1073,7 +1506,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (explicitStyleRequested) {
-                speechEngine.updatePhase(VoicePipelinePhase.PROCESSING)
+                speechEngine.updatePhase(VoicePipelinePhase.UNDERSTANDING)
             }
             val finalMessage = resolveMessageBodyForDispatch(
                 rawMessage = rawMessage,
@@ -1474,7 +1907,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 draft.isPlatformInstalled
             ) {
                 _pendingConfirmation.value = null
-                conversationContext = conversationContext.copy(lastContactName = name)
+                contextManager.updateContactFocus(name, draft.platform.displayName)
                 val started = System.currentTimeMillis()
                 viewModelScope.launch {
                     dispatchAutoSocialMessage(
@@ -1505,7 +1938,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 candidates = listOf(name to phoneNumber),
                 messageDraft = updatedDraft
             )
-            conversationContext = conversationContext.copy(lastContactName = name)
+            contextManager.updateContactFocus(name, draft.platform.displayName)
+            refreshContextDashboard()
             val prompt = if (draft.awaitingDictationForBody) {
                 "Selected $name. Now say your message."
             } else {
@@ -1518,23 +1952,96 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         _pendingConfirmation.value = null
         viewModelScope.launch {
             val started = System.currentTimeMillis()
-            val result = deviceController.executeDirectCall(name, phoneNumber)
-            conversationContext = conversationContext.copy(lastContactName = name)
-            finishExecution(
-                rawText = "Call $name",
-                command = NexusCommand.CallContact(
-                    rawText = pending.command.rawText,
-                    strippedText = name.lowercase(),
-                    language = pending.language,
-                    wakeWordMatched = pending.command.wakeWordMatched,
-                    contactQuery = name
-                ),
-                result = result,
-                confidence = 1.0f,
-                sourceLabel = "Selected Contact",
-                startedMs = started,
-                spokenText = result.title
-            )
+            contextManager.updateContactFocus(name)
+            when (val pendingCmd = pending.command) {
+                is NexusCommand.WhatsAppStatusControl -> {
+                    val result = deviceController.whatsappMediaManager.executeStatusAction(
+                        action = pendingCmd.action,
+                        resolvedContactName = name,
+                        emoji = pendingCmd.emoji,
+                        permittedPackages = permittedApps.value
+                    )
+                    finishExecution(
+                        rawText = pendingCmd.rawText,
+                        command = pendingCmd,
+                        result = result,
+                        confidence = 1.0f,
+                        sourceLabel = "WhatsApp Status",
+                        startedMs = started,
+                        spokenText = result.title
+                    )
+                }
+                is NexusCommand.WhatsAppMediaCommand -> {
+                    val resolvedCmd = pendingCmd.copy(contactQuery = name)
+                    handleWhatsAppMediaCommandWithResolvedContact(
+                        rawText = resolvedCmd.rawText,
+                        command = resolvedCmd,
+                        resolvedContact = name to phoneNumber,
+                        confidence = 1.0f,
+                        sourceLabel = "WhatsApp Media",
+                        startedMs = started
+                    )
+                }
+                is NexusCommand.InstagramControl -> {
+                    val resolvedTarget = if (phoneNumber.trim().startsWith("@")) phoneNumber.trim() else name
+                    val resolvedCmd = pendingCmd.copy(targetQuery = resolvedTarget)
+                    val (igResult, igCtx) = deviceController.executeInstagramControl(
+                        command = resolvedCmd,
+                        encryptedAliases = contactAliases.value,
+                        permittedPackages = permittedApps.value
+                    )
+                    contextManager.updateContactFocus(resolvedTarget, "Instagram")
+                    finishExecution(
+                        rawText = resolvedCmd.rawText,
+                        command = resolvedCmd,
+                        result = igResult,
+                        confidence = 1.0f,
+                        sourceLabel = "Instagram Control",
+                        startedMs = started,
+                        spokenText = igResult.title,
+                        instagramContextOverride = igCtx?.name
+                    )
+                }
+                is NexusCommand.ContextualAction -> {
+                    val chatResult = if (pendingCmd.action == ContextualActionType.OPEN_CHAT) {
+                        deviceController.openWhatsAppChatDirect(name, phoneNumber)
+                    } else {
+                        deviceController.executeContextualAction(
+                            command = pendingCmd.copy(targetEntity = name),
+                            encryptedAliases = contactAliases.value,
+                            permittedPackages = permittedApps.value
+                        )
+                    }
+                    contextManager.updateContactFocus(name, pendingCmd.targetApp ?: "WhatsApp")
+                    finishExecution(
+                        rawText = pendingCmd.rawText,
+                        command = pendingCmd.copy(targetEntity = name),
+                        result = chatResult,
+                        confidence = 1.0f,
+                        sourceLabel = "Contextual Chat",
+                        startedMs = started,
+                        spokenText = chatResult.title
+                    )
+                }
+                else -> {
+                    val result = deviceController.executeDirectCall(name, phoneNumber)
+                    finishExecution(
+                        rawText = "Call $name",
+                        command = NexusCommand.CallContact(
+                            rawText = pending.command.rawText,
+                            strippedText = name.lowercase(),
+                            language = pending.language,
+                            wakeWordMatched = pending.command.wakeWordMatched,
+                            contactQuery = name
+                        ),
+                        result = result,
+                        confidence = 1.0f,
+                        sourceLabel = "Selected Contact",
+                        startedMs = started,
+                        spokenText = result.title
+                    )
+                }
+            }
         }
     }
 
@@ -1562,13 +2069,17 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         confidence: Float,
         sourceLabel: String,
         startedMs: Long,
-        spokenText: String
+        spokenText: String,
+        voiceLockDecision: VoiceLockGateDecision? = _speakerAuth.value.lastGateDecision,
+        instagramContextOverride: String? = null
     ) {
         val totalLatency = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
         _lastPipelineLatencyMs.value = totalLatency
         _torchOn.value = deviceController.isTorchOn()
 
-        updateConversationContext(command, result)
+        updateConversationContext(rawText, command, result, confidence, instagramContextOverride)
+        processingStatusLabel = if (result.success) "Completed" else result.title
+        refreshContextDashboard()
 
         if (result.ambiguousContacts.isNotEmpty()) {
             _pendingConfirmation.value = PendingConfirmationUi(
@@ -1580,7 +2091,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
         } else {
             speechEngine.updatePhase(
-                if (result.success) VoicePipelinePhase.SUCCESS else VoicePipelinePhase.ERROR,
+                if (result.success) VoicePipelinePhase.COMPLETED else VoicePipelinePhase.REJECTED,
                 errorMessage = if (result.success) null else result.title
             )
         }
@@ -1601,7 +2112,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             result = result,
             confidencePercent = (confidence * 100).toInt().coerceIn(0, 100),
             latencyMs = totalLatency,
-            sourceLabel = sourceLabel
+            sourceLabel = sourceLabel,
+            voiceLockDecision = voiceLockDecision
         )
 
         speakShortFeedback(spokenText, command.language)
@@ -1611,21 +2123,218 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 commandText = redactedAuditCommand,
                 intentSummary = describeCommand(command),
                 outcome = result.title,
-                ownerVerified = true
+                ownerVerified = voiceLockDecision?.authorized ?: _speakerAuth.value.isSessionUnlocked
             )
         }
     }
 
-    private fun updateConversationContext(command: NexusCommand, result: ExecutionResult) {
-        conversationContext = when (command) {
-            is NexusCommand.CallContact -> conversationContext.copy(lastContactName = command.contactQuery)
-            is NexusCommand.WhatsAppMessage -> conversationContext.copy(lastContactName = command.recipientQuery)
-            is NexusCommand.MessageDraftNeeded -> conversationContext.copy(lastContactName = command.recipientQuery)
-            is NexusCommand.OpenApp -> conversationContext.copy(lastAppName = command.appQuery)
-            is NexusCommand.GoogleSearch -> conversationContext.copy(lastQuery = command.query)
-            is NexusCommand.YouTubeSearch -> conversationContext.copy(lastQuery = command.query)
-            is NexusCommand.ConversationalReply -> conversationContext.copy(lastReply = command.message)
-            else -> conversationContext.copy(lastReply = result.title)
+    private fun updateConversationContext(
+        rawText: String,
+        command: NexusCommand,
+        result: ExecutionResult,
+        confidence: Float,
+        instagramContextOverride: String? = null
+    ) {
+        val redactedCommandText = when (command) {
+            is NexusCommand.WhatsAppMessage -> "${command.platform} message to ${command.recipientQuery}"
+            else -> rawText
+        }
+        when (command) {
+            is NexusCommand.CallContact -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = "CALL_CONTACT",
+                targetApp = "Phone",
+                targetEntity = command.contactQuery,
+                screenSection = "Dialer",
+                contactName = command.contactQuery,
+                activeTaskLabel = "Call ${command.contactQuery}",
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence
+            )
+            is NexusCommand.WhatsAppMessage -> {
+                val appLabel = SocialPlatform.fromId(command.platform).displayName
+                contextManager.recordExecution(
+                    sanitizedCommandText = redactedCommandText,
+                    intentName = "SEND_MESSAGE",
+                    targetApp = appLabel,
+                    targetEntity = command.recipientQuery,
+                    screenSection = "Active Chat",
+                    contactName = command.recipientQuery,
+                    activeTaskLabel = "Messaging ${command.recipientQuery}",
+                    resultTitle = result.title,
+                    success = result.success,
+                    confidence = confidence
+                )
+            }
+            is NexusCommand.MessageDraftNeeded -> {
+                val appLabel = SocialPlatform.fromId(command.platform).displayName
+                contextManager.recordExecution(
+                    sanitizedCommandText = redactedCommandText,
+                    intentName = "DRAFT_MESSAGE",
+                    targetApp = appLabel,
+                    targetEntity = command.recipientQuery,
+                    screenSection = "Drafting Message",
+                    contactName = command.recipientQuery,
+                    activeTaskLabel = "Draft for ${command.recipientQuery}",
+                    resultTitle = result.title,
+                    success = result.success,
+                    confidence = confidence
+                )
+            }
+            is NexusCommand.OpenApp -> {
+                val normalizedApp = when (command.appQuery.lowercase().trim()) {
+                    "instagram", "insta", "ig" -> "Instagram"
+                    "whatsapp", "wa" -> "WhatsApp"
+                    "chrome", "google" -> "Browser"
+                    "youtube", "yt" -> "YouTube"
+                    "telegram", "tg" -> "Telegram"
+                    "snapchat", "snap" -> "Snapchat"
+                    else -> command.appQuery.replaceFirstChar { it.uppercase() }
+                }
+                contextManager.recordExecution(
+                    sanitizedCommandText = redactedCommandText,
+                    intentName = "OPEN_APP",
+                    targetApp = normalizedApp,
+                    targetEntity = normalizedApp,
+                    screenSection = "Home",
+                    activeTaskLabel = "$normalizedApp Active",
+                    resultTitle = result.title,
+                    success = result.success,
+                    confidence = confidence
+                )
+            }
+            is NexusCommand.InstagramControl -> {
+                val inferredIgCtx = instagramContextOverride ?: when (command.action) {
+                    InstagramAction.OPEN_REELS, InstagramAction.NEXT_REEL, InstagramAction.PREVIOUS_REEL,
+                    InstagramAction.LIKE_REEL, InstagramAction.UNLIKE_REEL, InstagramAction.SAVE_REEL,
+                    InstagramAction.UNSAVE_REEL, InstagramAction.PAUSE_REEL, InstagramAction.RESUME_REEL,
+                    InstagramAction.MUTE_AUDIO, InstagramAction.UNMUTE_AUDIO, InstagramAction.READ_REEL_INFO -> "REEL"
+                    InstagramAction.NEXT_POST, InstagramAction.PREVIOUS_POST, InstagramAction.LIKE_POST,
+                    InstagramAction.UNLIKE_POST, InstagramAction.SAVE_POST, InstagramAction.UNSAVE_POST -> "POST"
+                    InstagramAction.OPEN_PROFILE_BY_USERNAME, InstagramAction.OPEN_CREATOR_PROFILE,
+                    InstagramAction.OPEN_OWN_PROFILE, InstagramAction.FOLLOW_ACCOUNT,
+                    InstagramAction.UNFOLLOW_ACCOUNT, InstagramAction.CHECK_FOLLOW_STATUS -> "PROFILE"
+                    InstagramAction.OPEN_SEARCH, InstagramAction.OPEN_EXPLORE,
+                    InstagramAction.SEARCH_QUERY, InstagramAction.OPEN_SEARCH_RESULT -> "SEARCH"
+                    InstagramAction.OPEN_MESSAGES, InstagramAction.OPEN_DM_CHAT,
+                    InstagramAction.SEARCH_DM_CONVERSATIONS, InstagramAction.READ_VISIBLE_DM,
+                    InstagramAction.OPEN_CHAT_MEDIA -> "CHAT"
+                    InstagramAction.OPEN_SAVED_COLLECTION, InstagramAction.OPEN_SAVED_REELS,
+                    InstagramAction.OPEN_SAVED_POSTS, InstagramAction.SEARCH_SAVED_COLLECTION -> "SAVED"
+                    InstagramAction.OPEN_ARCHIVE, InstagramAction.OPEN_ARCHIVED_STORIES,
+                    InstagramAction.OPEN_ARCHIVED_POSTS, InstagramAction.RESTORE_ARCHIVED_POST -> "ARCHIVE"
+                    else -> null
+                }
+                contextManager.recordExecution(
+                    sanitizedCommandText = redactedCommandText,
+                    intentName = "INSTAGRAM_CONTROL",
+                    targetApp = "Instagram",
+                    targetEntity = command.targetQuery ?: inferredIgCtx,
+                    screenSection = inferredIgCtx?.lowercase()?.replaceFirstChar { it.uppercase() } ?: "Instagram",
+                    instagramContext = inferredIgCtx,
+                    contactName = command.targetQuery?.takeIf { it.isNotBlank() },
+                    activeTaskLabel = "Instagram • ${command.action.label}",
+                    resultTitle = result.title,
+                    success = result.success,
+                    confidence = confidence,
+                    actionType = command.action.name
+                )
+            }
+            is NexusCommand.WhatsAppStatusControl -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = "WHATSAPP_STATUS",
+                targetApp = "WhatsApp",
+                targetEntity = command.contactQuery ?: "Status",
+                screenSection = "Status / Updates",
+                contactName = command.contactQuery,
+                activeTaskLabel = "WhatsApp Status",
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence,
+                actionType = command.action.name
+            )
+            is NexusCommand.WhatsAppMediaCommand -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = "WHATSAPP_MEDIA",
+                targetApp = "WhatsApp",
+                targetEntity = command.contactQuery ?: "Media",
+                screenSection = "Media",
+                contactName = command.contactQuery,
+                activeTaskLabel = "WhatsApp Media",
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence,
+                actionType = command.action.name
+            )
+            is NexusCommand.GoogleSearch -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = "GOOGLE_SEARCH",
+                targetApp = "Browser",
+                targetEntity = command.query,
+                screenSection = "Web Search",
+                searchQuery = command.query,
+                activeTaskLabel = "Search: ${command.query.take(28)}",
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence
+            )
+            is NexusCommand.YouTubeSearch -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = "YOUTUBE_SEARCH",
+                targetApp = "YouTube",
+                targetEntity = command.query,
+                screenSection = "YouTube Search",
+                searchQuery = command.query,
+                activeTaskLabel = "YouTube: ${command.query.take(28)}",
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence
+            )
+            is NexusCommand.SystemControl -> {
+                val isSettingsSection = command.target in setOf(
+                    SystemControlTarget.BLUETOOTH,
+                    SystemControlTarget.WIFI,
+                    SystemControlTarget.MOBILE_DATA,
+                    SystemControlTarget.BRIGHTNESS,
+                    SystemControlTarget.SETTINGS
+                )
+                contextManager.recordExecution(
+                    sanitizedCommandText = redactedCommandText,
+                    intentName = "SYSTEM_CONTROL",
+                    targetApp = if (isSettingsSection) "Settings" else "System",
+                    targetEntity = command.target.displayName,
+                    screenSection = command.target.displayName,
+                    activeTaskLabel = command.target.displayName,
+                    resultTitle = result.title,
+                    success = result.success,
+                    confidence = confidence,
+                    actionType = command.target.name
+                )
+            }
+            is NexusCommand.ContextualAction -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = "CONTEXTUAL_ACTION",
+                targetApp = command.targetApp,
+                targetEntity = command.targetEntity,
+                contactName = if (command.action == ContextualActionType.OPEN_CHAT) command.targetEntity else null,
+                searchQuery = if (command.targetApp.equals("Browser", ignoreCase = true)) command.inputText else null,
+                activeTaskLabel = command.action.label,
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence,
+                actionType = command.action.name
+            )
+            else -> contextManager.recordExecution(
+                sanitizedCommandText = redactedCommandText,
+                intentName = describeCommand(command),
+                targetApp = null,
+                targetEntity = null,
+                activeTaskLabel = result.title,
+                resultTitle = result.title,
+                success = result.success,
+                confidence = confidence
+            )
         }
     }
 
@@ -1687,18 +2396,40 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 action = ai.platform?.uppercase() ?: "PLAY_PAUSE"
             )
             "SYSTEM_CONTROL" -> {
-                val sysTarget = when (ai.platform?.lowercase()) {
-                    "flashlight" -> SystemControlTarget.FLASHLIGHT
-                    "wifi" -> SystemControlTarget.WIFI
-                    "mobile_data" -> SystemControlTarget.MOBILE_DATA
-                    "bluetooth" -> SystemControlTarget.BLUETOOTH
-                    "volume_up" -> SystemControlTarget.VOLUME_UP
-                    "volume_down" -> SystemControlTarget.VOLUME_DOWN
-                    "mute" -> SystemControlTarget.MUTE
-                    "unmute" -> SystemControlTarget.UNMUTE
+                val p = ai.platform?.lowercase().orEmpty()
+                val sysTarget = when {
+                    p == "flashlight" -> SystemControlTarget.FLASHLIGHT
+                    p == "wifi" -> SystemControlTarget.WIFI
+                    p == "mobile_data" -> SystemControlTarget.MOBILE_DATA
+                    p == "bluetooth" -> SystemControlTarget.BLUETOOTH
+                    p == "volume_up" -> SystemControlTarget.VOLUME_UP
+                    p == "volume_down" -> SystemControlTarget.VOLUME_DOWN
+                    p.startsWith("brightness") -> SystemControlTarget.BRIGHTNESS
+                    p == "mute" -> SystemControlTarget.MUTE
+                    p == "unmute" -> SystemControlTarget.UNMUTE
                     else -> SystemControlTarget.SETTINGS
                 }
-                NexusCommand.SystemControl(raw, raw, lang, wakeMatched, sysTarget, DesiredToggleState.TOGGLE)
+                val state = when {
+                    p.endsWith("_up") || ai.action.equals("ON", ignoreCase = true) -> DesiredToggleState.ON
+                    p.endsWith("_down") || ai.action.equals("OFF", ignoreCase = true) -> DesiredToggleState.OFF
+                    else -> DesiredToggleState.TOGGLE
+                }
+                NexusCommand.SystemControl(raw, raw, lang, wakeMatched, sysTarget, state)
+            }
+            "CONTEXTUAL_ACTION" -> {
+                val ctxAct = ContextualActionType.entries.firstOrNull {
+                    it.name.equals(ai.action?.trim(), ignoreCase = true)
+                } ?: ContextualActionType.REPEAT_LAST_TASK
+                NexusCommand.ContextualAction(
+                    rawText = raw,
+                    strippedText = raw,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = ctxAct,
+                    targetApp = ai.platform?.takeIf { it.isNotBlank() },
+                    targetEntity = target.takeIf { it.isNotBlank() },
+                    inputText = ai.messageBody?.takeIf { it.isNotBlank() }
+                )
             }
             "SET_ALARM_TIMER" -> {
                 val spec = ai.messageBody.orEmpty()
@@ -1712,10 +2443,682 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     NexusCommand.SetAlarmOrTimer(raw, raw, lang, wakeMatched, false, hr, mn, null, "Nexus Alarm")
                 }
             }
+            "WHATSAPP_STATUS" -> {
+                val statusAction = when (ai.platform?.lowercase()) {
+                    "status_contact" -> WhatsAppStatusAction.OPEN_CONTACT_STATUS
+                    "status_like" -> WhatsAppStatusAction.LIKE_STATUS
+                    "status_react" -> WhatsAppStatusAction.REACT_STATUS
+                    "status_next" -> WhatsAppStatusAction.NEXT_STATUS
+                    "status_previous" -> WhatsAppStatusAction.PREVIOUS_STATUS
+                    else -> WhatsAppStatusAction.OPEN_UPDATES
+                }
+                NexusCommand.WhatsAppStatusControl(
+                    rawText = raw,
+                    strippedText = raw,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = statusAction,
+                    contactQuery = target.ifBlank { null },
+                    emoji = ai.messageBody?.takeIf { it.isNotBlank() }
+                )
+            }
+            "WHATSAPP_MEDIA" -> {
+                val p = ai.platform?.lowercase().orEmpty()
+                val mediaAction = when (p) {
+                    "media_save_gallery" -> WhatsAppMediaAction.DOWNLOAD_TO_GALLERY
+                    "media_open_gallery" -> WhatsAppMediaAction.OPEN_IN_GALLERY
+                    "media_chat" -> WhatsAppMediaAction.OPEN_CHAT_MEDIA
+                    "media_share_whatsapp" -> WhatsAppMediaAction.SHARE_VIA_WHATSAPP
+                    else -> WhatsAppMediaAction.FIND_AND_OPEN
+                }
+                val mediaType = if (p.contains("video")) WhatsAppMediaType.VIDEO else WhatsAppMediaType.PHOTO
+                NexusCommand.WhatsAppMediaCommand(
+                    rawText = raw,
+                    strippedText = raw,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = mediaAction,
+                    mediaType = mediaType,
+                    contactQuery = target.ifBlank { null },
+                    dateHint = ai.messageBody?.takeIf { it.isNotBlank() }
+                )
+            }
+            "INSTAGRAM_CONTROL" -> {
+                val actionKey = ai.platform?.trim().orEmpty()
+                val igAction = InstagramAction.entries.firstOrNull {
+                    it.name.equals(actionKey, ignoreCase = true)
+                } ?: InstagramAction.OPEN_HOME
+                NexusCommand.InstagramControl(
+                    rawText = raw,
+                    strippedText = raw,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = igAction,
+                    targetQuery = target.ifBlank { null },
+                    useCurrentContext = target.isBlank()
+                )
+            }
             "BLOCKED" -> NexusCommand.LegalBlocked(raw, raw, lang, wakeMatched, ai.spokenReply)
             "CONVERSATIONAL_REPLY" -> NexusCommand.ConversationalReply(raw, raw, lang, wakeMatched, ai.spokenReply)
             else -> NexusCommand.ClarificationNeeded(raw, raw, lang, wakeMatched, ai.spokenReply)
         }
+    }
+
+    private suspend fun handleWhatsAppMediaCommand(
+        rawText: String,
+        command: NexusCommand.WhatsAppMediaCommand,
+        confidence: Float,
+        sourceLabel: String,
+        startedMs: Long
+    ) {
+        val contactQuery = command.contactQuery?.takeIf { it.isNotBlank() }
+        var resolvedContact: Pair<String, String>? = null
+
+        if (contactQuery != null) {
+            val candidates = deviceController.findContactCandidates(contactQuery, contactAliases.value)
+            if (candidates.isEmpty()) {
+                val hasContactsPerm = deviceController.hasPermission(Manifest.permission.READ_CONTACTS)
+                val res = ExecutionResult(
+                    success = false,
+                    title = "Contact \"$contactQuery\" not found",
+                    detail = if (hasContactsPerm) {
+                        "No saved contact matched \"$contactQuery\". Add the contact first so Nexus does not select an unrelated file."
+                    } else {
+                        "Grant Contacts permission so Nexus can look up \"$contactQuery\" safely."
+                    },
+                    needsPermission = if (hasContactsPerm) null else Manifest.permission.READ_CONTACTS
+                )
+                finishExecution(rawText, command, res, confidence, "Contact Guard", startedMs, res.title)
+                return
+            }
+            if (candidates.size > 1) {
+                _pendingConfirmation.value = PendingConfirmationUi(
+                    command = command,
+                    summary = "Multiple contacts match \"$contactQuery\". Choose who you meant:",
+                    language = command.language,
+                    candidates = candidates.take(4)
+                )
+                speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
+                val prompt = if (command.language == DetectedLanguage.ENGLISH) {
+                    "Multiple contacts match $contactQuery. Select which contact."
+                } else {
+                    "$contactQuery नाम से एक से ज़्यादा कॉन्टैक्ट हैं। सही कॉन्टैक्ट चुनें।"
+                }
+                speakShortFeedback(prompt, command.language)
+                return
+            }
+            resolvedContact = candidates.first()
+        }
+
+        handleWhatsAppMediaCommandWithResolvedContact(
+            rawText = rawText,
+            command = command,
+            resolvedContact = resolvedContact,
+            confidence = confidence,
+            sourceLabel = sourceLabel,
+            startedMs = startedMs
+        )
+    }
+
+    private suspend fun handleWhatsAppMediaCommandWithResolvedContact(
+        rawText: String,
+        command: NexusCommand.WhatsAppMediaCommand,
+        resolvedContact: Pair<String, String>?,
+        confidence: Float,
+        sourceLabel: String,
+        startedMs: Long
+    ) {
+        val manager = deviceController.whatsappMediaManager
+        val folderLinked = manager.hasValidLinkedMediaFolder(settings.value.whatsappMediaFolderUri)
+        val currentMedia = _whatsappMediaState.value.activeItem
+
+        when (command.action) {
+            WhatsAppMediaAction.OPEN_CHAT_MEDIA -> {
+                if (resolvedContact != null) {
+                    val res = manager.openWhatsAppChatMedia(resolvedContact.first, resolvedContact.second, permittedApps.value)
+                    _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                        suggestedChatContact = resolvedContact,
+                        folderLinked = folderLinked
+                    )
+                    finishExecution(rawText, command, res, confidence, sourceLabel, startedMs, res.title)
+                } else {
+                    val permErr = manager.checkWhatsAppPermission(permittedApps.value)
+                    val res = permErr ?: ExecutionResult(
+                        success = false,
+                        title = "Contact name needed for chat media",
+                        detail = "Specify which contact's WhatsApp chat media to open (e.g. \"Papa ki WhatsApp chat media kholo\")."
+                    )
+                    finishExecution(rawText, command, res, confidence, sourceLabel, startedMs, res.title)
+                }
+            }
+
+            WhatsAppMediaAction.OPEN_IN_GALLERY -> {
+                if (currentMedia != null && currentMedia.sourceLabel == "Saved Gallery" &&
+                    (command.mediaType == WhatsAppMediaType.ANY || currentMedia.mediaType == command.mediaType)
+                ) {
+                    val res = manager.openMediaInGallery(currentMedia)
+                    finishExecution(rawText, command, res, confidence, "Gallery Viewer", startedMs, res.title)
+                    return
+                }
+                _whatsappMediaState.value = _whatsappMediaState.value.copy(isWorking = true, folderLinked = folderLinked)
+                val savedItems = manager.queryNexusSavedGalleryItems(command.mediaType)
+                when {
+                    savedItems.size == 1 -> {
+                        val only = savedItems.first()
+                        val thumb = manager.loadThumbnail(only.uriString)
+                        _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+                            activeItem = only,
+                            activeThumbnail = thumb,
+                            folderLinked = folderLinked,
+                            title = "Saved Gallery ${only.mediaType.label}",
+                            subtitle = only.displayName
+                        )
+                        val res = manager.openMediaInGallery(only)
+                        finishExecution(rawText, command, res, confidence, "Gallery Viewer", startedMs, res.title)
+                    }
+                    savedItems.size > 1 -> {
+                        _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+                            candidateMatches = savedItems,
+                            folderLinked = folderLinked,
+                            title = "Saved WhatsApp ${command.mediaType.label}s (${savedItems.size})",
+                            subtitle = "Multiple saved files match — tap which one to open in Gallery.",
+                            isWorking = false
+                        )
+                        loadThumbnailsForCandidatesAsync(savedItems)
+                        val res = ExecutionResult(
+                            success = true,
+                            title = "Found ${savedItems.size} saved ${command.mediaType.label.lowercase()}s",
+                            detail = "Choose the exact file below to open in your Gallery viewer."
+                        )
+                        finishExecution(rawText, command, res, confidence, "Gallery Search", startedMs, res.title)
+                    }
+                    else -> {
+                        _whatsappMediaState.value = _whatsappMediaState.value.copy(isWorking = false)
+                        val res = manager.openSystemGalleryApp()
+                        finishExecution(
+                            rawText,
+                            command,
+                            res.copy(detail = "No WhatsApp media saved by Nexus yet — opened your Gallery app."),
+                            confidence,
+                            "Gallery App",
+                            startedMs,
+                            res.title
+                        )
+                    }
+                }
+            }
+
+            WhatsAppMediaAction.DOWNLOAD_TO_GALLERY -> {
+                if (command.useCurrentContext || (resolvedContact == null && currentMedia != null && command.dateHint == null)) {
+                    if (currentMedia != null) {
+                        saveMediaCandidateToGalleryInternal(rawText, command, currentMedia, confidence, startedMs)
+                        return
+                    }
+                    _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                        pendingPostPickAction = WhatsAppMediaAction.DOWNLOAD_TO_GALLERY,
+                        folderLinked = folderLinked,
+                        title = "Select ${command.mediaType.label} to save",
+                        subtitle = "Pick a photo or video to verify & save into Gallery."
+                    )
+                    _photoPickerEvents.tryEmit(command.mediaType)
+                    val res = ExecutionResult(
+                        success = true,
+                        title = "Select photo/video to save",
+                        detail = "Choose the media in Photo Picker and Nexus will verify & save it to Gallery."
+                    )
+                    finishExecution(rawText, command, res, confidence, "Photo Picker", startedMs, res.title)
+                    return
+                }
+
+                // Contact or date search requested for Download
+                searchAndPresentWhatsAppMedia(
+                    rawText = rawText,
+                    command = command,
+                    resolvedContact = resolvedContact,
+                    postPickAction = WhatsAppMediaAction.DOWNLOAD_TO_GALLERY,
+                    confidence = confidence,
+                    sourceLabel = sourceLabel,
+                    startedMs = startedMs
+                )
+            }
+
+            WhatsAppMediaAction.SHARE_VIA_WHATSAPP -> {
+                manager.checkWhatsAppPermission(permittedApps.value)?.let { blocked ->
+                    finishExecution(rawText, command, blocked, confidence, "App Gate", startedMs, blocked.title)
+                    return
+                }
+                if (currentMedia != null) {
+                    val res = manager.shareMediaViaWhatsApp(currentMedia, resolvedContact?.first, permittedApps.value)
+                    finishExecution(rawText, command, res, confidence, "WhatsApp Share", startedMs, res.title)
+                } else {
+                    _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                        pendingPostPickAction = WhatsAppMediaAction.SHARE_VIA_WHATSAPP,
+                        pendingShareTargetName = resolvedContact?.first,
+                        folderLinked = folderLinked,
+                        title = "Select ${command.mediaType.label} to share on WhatsApp",
+                        subtitle = resolvedContact?.first?.let { "Recipient: $it" } ?: "Pick a photo or video to share."
+                    )
+                    _photoPickerEvents.tryEmit(command.mediaType)
+                    val res = ExecutionResult(
+                        success = true,
+                        title = "Select photo/video to share",
+                        detail = "Pick a photo or video and Nexus will open WhatsApp share for you."
+                    )
+                    finishExecution(rawText, command, res, confidence, "Photo Picker", startedMs, res.title)
+                }
+            }
+
+            WhatsAppMediaAction.FIND_AND_OPEN -> {
+                searchAndPresentWhatsAppMedia(
+                    rawText = rawText,
+                    command = command,
+                    resolvedContact = resolvedContact,
+                    postPickAction = WhatsAppMediaAction.FIND_AND_OPEN,
+                    confidence = confidence,
+                    sourceLabel = sourceLabel,
+                    startedMs = startedMs
+                )
+            }
+        }
+    }
+
+    private suspend fun searchAndPresentWhatsAppMedia(
+        rawText: String,
+        command: NexusCommand.WhatsAppMediaCommand,
+        resolvedContact: Pair<String, String>?,
+        postPickAction: WhatsAppMediaAction,
+        confidence: Float,
+        sourceLabel: String,
+        startedMs: Long
+    ) {
+        val manager = deviceController.whatsappMediaManager
+        val folderUri = settings.value.whatsappMediaFolderUri
+        val folderLinked = manager.hasValidLinkedMediaFolder(folderUri)
+
+        if (!folderLinked) {
+            _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+                activeItem = _whatsappMediaState.value.activeItem,
+                activeThumbnail = _whatsappMediaState.value.activeThumbnail,
+                folderLinked = false,
+                suggestedChatContact = resolvedContact,
+                pendingPostPickAction = postPickAction,
+                title = resolvedContact?.let { "${it.first}'s ${command.mediaType.label}" } ?: "WhatsApp ${command.mediaType.label}",
+                subtitle = if (resolvedContact != null) {
+                    "Android blocks apps from reading WhatsApp's encrypted chat database directly. Open ${resolvedContact.first}'s WhatsApp chat media, or link your WhatsApp Media folder / pick via Photo Picker."
+                } else {
+                    "Link your WhatsApp Media folder once or use the zero-permission Photo Picker."
+                }
+            )
+            val res = ExecutionResult(
+                success = true,
+                title = if (resolvedContact != null) {
+                    "Ready to view ${resolvedContact.first}'s WhatsApp media"
+                } else {
+                    "Pick photo/video or link WhatsApp folder"
+                },
+                detail = if (resolvedContact != null) {
+                    "WhatsApp encrypts chat sender metadata. Tap \"Open ${resolvedContact.first}'s Chat Media\" below or pick from your WhatsApp Media folder."
+                } else {
+                    "Tap Pick Photo/Video or Link WhatsApp Media Folder below without broad storage permissions."
+                }
+            )
+            finishExecution(rawText, command, res, confidence, sourceLabel, startedMs, res.title)
+            return
+        }
+
+        _whatsappMediaState.value = _whatsappMediaState.value.copy(isWorking = true, folderLinked = true)
+        val searchOutcome = manager.searchLinkedFolderMedia(
+            folderUriString = folderUri,
+            mediaType = command.mediaType,
+            dateHint = command.dateHint,
+            relativeDateDays = command.relativeDateDays
+        )
+
+        if (searchOutcome.items.isEmpty()) {
+            _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+                candidateMatches = emptyList(),
+                folderLinked = true,
+                suggestedChatContact = resolvedContact,
+                pendingPostPickAction = postPickAction,
+                title = "No matching ${command.mediaType.label.lowercase()} found",
+                subtitle = "No files matched ${searchOutcome.filterSummary} in the linked folder.",
+                isWorking = false
+            )
+            val res = ExecutionResult(
+                success = false,
+                title = "No matching ${command.mediaType.label.lowercase()} found",
+                detail = if (resolvedContact != null) {
+                    "No files matched ${searchOutcome.filterSummary}. Try opening ${resolvedContact.first}'s WhatsApp Chat Media instead."
+                } else {
+                    "No files matched ${searchOutcome.filterSummary} in your linked folder."
+                }
+            )
+            finishExecution(rawText, command, res, confidence, "WhatsApp Media", startedMs, res.title)
+            return
+        }
+
+        // Strict truthfulness rule: never auto-claim a folder image belongs to a specific sender (WhatsApp encrypts sender map),
+        // and if >1 match exists for any query, ask user to pick instead of guessing.
+        if (resolvedContact == null && searchOutcome.items.size == 1) {
+            val match = searchOutcome.items.first()
+            if (postPickAction == WhatsAppMediaAction.DOWNLOAD_TO_GALLERY) {
+                saveMediaCandidateToGalleryInternal(rawText, command, match, confidence, startedMs)
+            } else {
+                val thumb = manager.loadThumbnail(match.uriString)
+                _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+                    activeItem = match,
+                    activeThumbnail = thumb,
+                    folderLinked = true,
+                    title = "Found ${match.mediaType.label}",
+                    subtitle = match.displayName,
+                    isWorking = false
+                )
+                val openRes = manager.openMediaInGallery(match)
+                finishExecution(rawText, command, openRes, confidence, "WhatsApp Media", startedMs, openRes.title)
+            }
+            return
+        }
+
+        val contactBanner = resolvedContact?.let { (name, _) ->
+            "WhatsApp does not tag local filenames with sender names. Pick from recent files (${searchOutcome.filterSummary}) OR open $name's WhatsApp Chat Media directly:"
+        } ?: "Multiple ${command.mediaType.label.lowercase()}s matched (${searchOutcome.filterSummary}) — select which one:"
+
+        _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+            activeItem = _whatsappMediaState.value.activeItem,
+            activeThumbnail = _whatsappMediaState.value.activeThumbnail,
+            candidateMatches = searchOutcome.items,
+            folderLinked = true,
+            suggestedChatContact = resolvedContact,
+            pendingPostPickAction = postPickAction,
+            title = if (resolvedContact != null) {
+                "Verify ${resolvedContact.first}'s ${command.mediaType.label}"
+            } else {
+                "Multiple ${command.mediaType.label}s Matched (${searchOutcome.items.size})"
+            },
+            subtitle = contactBanner,
+            isWorking = false
+        )
+        loadThumbnailsForCandidatesAsync(searchOutcome.items)
+
+        val res = ExecutionResult(
+            success = true,
+            title = if (resolvedContact != null) {
+                "Choose ${resolvedContact.first}'s ${command.mediaType.label.lowercase()} or open chat"
+            } else {
+                "Found ${searchOutcome.items.size} matching ${command.mediaType.label.lowercase()}s"
+            },
+            detail = contactBanner
+        )
+        val spoken = if (resolvedContact != null) {
+            if (command.language == DetectedLanguage.ENGLISH) {
+                "Found recent WhatsApp files. Confirm which photo is ${resolvedContact.first}'s or open ${resolvedContact.first}'s chat."
+            } else {
+                "WhatsApp media mili hai. Confirm karein kaunsi file ${resolvedContact.first} ki hai, ya chat kholein."
+            }
+        } else {
+            "Found ${searchOutcome.items.size} matches. Select which one."
+        }
+        finishExecution(rawText, command, res, confidence, "WhatsApp Media", startedMs, spoken)
+    }
+
+    private suspend fun saveMediaCandidateToGalleryInternal(
+        rawText: String,
+        command: NexusCommand,
+        candidate: WhatsAppMediaCandidate,
+        confidence: Float,
+        startedMs: Long
+    ) {
+        val dedupKey = "save|${candidate.uriString}"
+        val now = System.currentTimeMillis()
+        if (isHandlingMediaAction || (lastMediaActionKey == dedupKey && (now - lastMediaActionTimeMs) < 3_000L)) {
+            return
+        }
+        isHandlingMediaAction = true
+        lastMediaActionKey = dedupKey
+        lastMediaActionTimeMs = now
+        try {
+            _whatsappMediaState.value = _whatsappMediaState.value.copy(isWorking = true)
+            val outcome = deviceController.whatsappMediaManager.saveMediaToGallery(candidate)
+            val updatedCandidate = outcome.savedCandidate ?: candidate
+            val thumb = deviceController.whatsappMediaManager.loadThumbnail(updatedCandidate.uriString)
+            _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                activeItem = updatedCandidate,
+                activeThumbnail = thumb,
+                isWorking = false,
+                title = outcome.title,
+                subtitle = outcome.detail,
+                pendingPostPickAction = null
+            )
+            val res = ExecutionResult(outcome.success, outcome.title, outcome.detail)
+            finishExecution(rawText, command, res, confidence, "MediaStore Gallery", startedMs, outcome.title)
+        } finally {
+            isHandlingMediaAction = false
+        }
+    }
+
+    private fun loadThumbnailsForCandidatesAsync(items: List<WhatsAppMediaCandidate>) {
+        viewModelScope.launch {
+            val thumbs = mutableMapOf<String, ImageBitmap>()
+            items.take(10).forEach { item ->
+                deviceController.whatsappMediaManager.loadThumbnail(item.uriString, maxSizePx = 180)?.let { bmp ->
+                    thumbs[item.uriString] = bmp
+                }
+            }
+            if (thumbs.isNotEmpty()) {
+                _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                    matchThumbnails = _whatsappMediaState.value.matchThumbnails + thumbs
+                )
+            }
+        }
+    }
+
+    fun requestMediaPicker(mediaType: WhatsAppMediaType = WhatsAppMediaType.ANY) {
+        _whatsappMediaState.value = _whatsappMediaState.value.copy(
+            pendingPostPickAction = null,
+            pendingShareTargetName = null
+        )
+        _photoPickerEvents.tryEmit(mediaType)
+    }
+
+    fun requestWhatsAppFolderLink() {
+        _folderPickerEvents.tryEmit(Unit)
+    }
+
+    fun onWhatsAppFolderLinked(uri: Uri?) {
+        if (uri == null) return
+        viewModelScope.launch {
+            repository.updateWhatsappMediaFolderUri(uri.toString())
+            val items = deviceController.whatsappMediaManager.searchLinkedFolderMedia(
+                folderUriString = uri.toString(),
+                mediaType = WhatsAppMediaType.ANY,
+                dateHint = null,
+                relativeDateDays = null
+            )
+            _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                folderLinked = true,
+                candidateMatches = items.items,
+                title = "WhatsApp Media Folder Linked",
+                subtitle = "Indexed ${items.items.size} recent photos/videos."
+            )
+            if (items.items.isNotEmpty()) {
+                loadThumbnailsForCandidatesAsync(items.items)
+            }
+            speakShortFeedback("WhatsApp media folder linked.", DetectedLanguage.ENGLISH)
+        }
+    }
+
+    fun onMediaPickedFromPicker(uri: Uri?) {
+        if (uri == null) {
+            _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                pendingPostPickAction = null,
+                pendingShareTargetName = null
+            )
+            return
+        }
+        viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            val candidate = deviceController.whatsappMediaManager.inspectPickedUri(uri) ?: return@launch
+            val thumb = deviceController.whatsappMediaManager.loadThumbnail(candidate.uriString)
+            val postAction = _whatsappMediaState.value.pendingPostPickAction
+            val targetName = _whatsappMediaState.value.pendingShareTargetName
+
+            _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                activeItem = candidate,
+                activeThumbnail = thumb,
+                candidateMatches = emptyList(),
+                pendingPostPickAction = null,
+                pendingShareTargetName = null,
+                title = "Selected ${candidate.mediaType.label}",
+                subtitle = candidate.displayName
+            )
+
+            when (postAction) {
+                WhatsAppMediaAction.DOWNLOAD_TO_GALLERY -> {
+                    val dummyCmd = NexusCommand.WhatsAppMediaCommand(
+                        rawText = "Save selected media to gallery",
+                        strippedText = "save media",
+                        language = DetectedLanguage.ENGLISH,
+                        wakeWordMatched = false,
+                        action = WhatsAppMediaAction.DOWNLOAD_TO_GALLERY,
+                        mediaType = candidate.mediaType
+                    )
+                    saveMediaCandidateToGalleryInternal("Save to Gallery", dummyCmd, candidate, 1.0f, started)
+                }
+                WhatsAppMediaAction.SHARE_VIA_WHATSAPP -> {
+                    val res = deviceController.whatsappMediaManager.shareMediaViaWhatsApp(
+                        candidate = candidate,
+                        targetContactName = targetName,
+                        permittedPackages = permittedApps.value
+                    )
+                    _lastExecution.value = LastExecutionCard(
+                        commandText = "Share ${candidate.displayName} on WhatsApp",
+                        intentLabel = "WhatsApp • Share Media",
+                        language = DetectedLanguage.ENGLISH,
+                        wakeWordMatched = false,
+                        result = res,
+                        sourceLabel = "WhatsApp Share"
+                    )
+                    speakShortFeedback(res.title, DetectedLanguage.ENGLISH)
+                }
+                else -> {}
+            }
+        }
+    }
+
+    fun selectMediaCandidate(candidate: WhatsAppMediaCandidate) {
+        val now = System.currentTimeMillis()
+        if (isHandlingMediaAction || (lastMediaActionKey == "select|${candidate.uriString}" && (now - lastMediaActionTimeMs) < 500L)) {
+            return
+        }
+        lastMediaActionKey = "select|${candidate.uriString}"
+        lastMediaActionTimeMs = now
+
+        viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            val thumb = _whatsappMediaState.value.matchThumbnails[candidate.uriString]
+                ?: deviceController.whatsappMediaManager.loadThumbnail(candidate.uriString)
+            val postAction = _whatsappMediaState.value.pendingPostPickAction
+
+            _whatsappMediaState.value = _whatsappMediaState.value.copy(
+                activeItem = candidate,
+                activeThumbnail = thumb,
+                pendingPostPickAction = null,
+                title = candidate.displayName,
+                subtitle = candidate.sourceLabel
+            )
+
+            if (postAction == WhatsAppMediaAction.DOWNLOAD_TO_GALLERY) {
+                val cmd = NexusCommand.WhatsAppMediaCommand(
+                    rawText = "Download ${candidate.displayName}",
+                    strippedText = "download media",
+                    language = DetectedLanguage.ENGLISH,
+                    wakeWordMatched = false,
+                    action = WhatsAppMediaAction.DOWNLOAD_TO_GALLERY,
+                    mediaType = candidate.mediaType
+                )
+                saveMediaCandidateToGalleryInternal("Save ${candidate.displayName}", cmd, candidate, 1.0f, started)
+            } else {
+                val res = deviceController.whatsappMediaManager.openMediaInGallery(candidate)
+                _lastExecution.value = LastExecutionCard(
+                    commandText = "Open ${candidate.displayName}",
+                    intentLabel = "WhatsApp • Open ${candidate.mediaType.label}",
+                    language = DetectedLanguage.ENGLISH,
+                    wakeWordMatched = false,
+                    result = res,
+                    sourceLabel = "Media Selector"
+                )
+            }
+        }
+    }
+
+    fun saveActiveMediaToGallery() {
+        val active = _whatsappMediaState.value.activeItem ?: return
+        viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            val cmd = NexusCommand.WhatsAppMediaCommand(
+                rawText = "Save ${active.displayName} to gallery",
+                strippedText = "save to gallery",
+                language = DetectedLanguage.ENGLISH,
+                wakeWordMatched = false,
+                action = WhatsAppMediaAction.DOWNLOAD_TO_GALLERY,
+                mediaType = active.mediaType
+            )
+            saveMediaCandidateToGalleryInternal("Save ${active.displayName}", cmd, active, 1.0f, started)
+        }
+    }
+
+    fun openActiveMediaInGallery() {
+        val active = _whatsappMediaState.value.activeItem ?: return
+        val res = deviceController.whatsappMediaManager.openMediaInGallery(active)
+        _lastExecution.value = LastExecutionCard(
+            commandText = "Open ${active.displayName} in Gallery",
+            intentLabel = "Gallery • View",
+            language = DetectedLanguage.ENGLISH,
+            wakeWordMatched = false,
+            result = res,
+            sourceLabel = "Gallery Viewer"
+        )
+    }
+
+    fun shareActiveMediaOnWhatsApp(targetContactName: String? = null) {
+        val active = _whatsappMediaState.value.activeItem ?: return
+        val res = deviceController.whatsappMediaManager.shareMediaViaWhatsApp(
+            candidate = active,
+            targetContactName = targetContactName,
+            permittedPackages = permittedApps.value
+        )
+        _lastExecution.value = LastExecutionCard(
+            commandText = "Share ${active.displayName} on WhatsApp",
+            intentLabel = "WhatsApp • Share Media",
+            language = DetectedLanguage.ENGLISH,
+            wakeWordMatched = false,
+            result = res,
+            sourceLabel = "WhatsApp Share"
+        )
+    }
+
+    fun openSuggestedChatMedia(contactName: String, phoneNumber: String) {
+        val res = deviceController.whatsappMediaManager.openWhatsAppChatMedia(
+            contactName = contactName,
+            phoneNumber = phoneNumber,
+            permittedPackages = permittedApps.value
+        )
+        _lastExecution.value = LastExecutionCard(
+            commandText = "Open $contactName WhatsApp Chat Media",
+            intentLabel = "WhatsApp • Chat Media",
+            language = DetectedLanguage.ENGLISH,
+            wakeWordMatched = false,
+            result = res,
+            sourceLabel = "WhatsApp Chat"
+        )
+    }
+
+    fun clearActiveWhatsAppMedia() {
+        _whatsappMediaState.value = ActiveWhatsAppMediaUi(
+            folderLinked = deviceController.whatsappMediaManager.hasValidLinkedMediaFolder(
+                settings.value.whatsappMediaFolderUri
+            )
+        )
     }
 
     fun executeQuickSystemControl(target: SystemControlTarget) {
@@ -1747,50 +3150,103 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
     fun recordEnrollmentSample() {
         if (_enrollmentState.value.isCapturing) return
+        if (!settings.value.voiceLockConsentAccepted) {
+            _enrollmentState.value = _enrollmentState.value.copy(
+                statusMessage = "Please accept the local biometric VoiceLock consent toggle first."
+            )
+            return
+        }
         viewModelScope.launch {
             val step = _enrollmentState.value.stepIndex
+            val total = VOICELOCK_ENROLLMENT_PHRASES.size
+            val phrase = VOICELOCK_ENROLLMENT_PHRASES.getOrElse(step) { VOICELOCK_ENROLLMENT_PHRASES.first() }
             _enrollmentState.value = _enrollmentState.value.copy(
                 isCapturing = true,
-                statusMessage = "Listening for phrase ${step + 1}/3... Speak clearly."
+                currentPrompt = phrase,
+                statusMessage = "Say (${step + 1}/$total): \"$phrase\""
             )
-            val result = VoicePrintEngine.captureVoiceSample(durationMillis = 2200L) { rms ->
+            val result = VoicePrintEngine.captureVoiceSample(durationMillis = 2400L) { rms ->
                 _enrollmentState.value = _enrollmentState.value.copy(liveRms = rms)
             }
             val vec = result.featureVector
-            if (vec == null) {
+            val antiSpoof = result.antiSpoof
+            if (vec == null || antiSpoof == null) {
                 _enrollmentState.value = _enrollmentState.value.copy(
                     isCapturing = false,
                     liveRms = 0f,
-                    statusMessage = result.errorMessage ?: "Sample failed. Try again."
+                    lastSampleQuality = "Too quiet / unclear",
+                    statusMessage = result.errorMessage ?: "Sample too quiet. Speak clearly and try again."
+                )
+                return@launch
+            }
+            if (!antiSpoof.passed) {
+                _enrollmentState.value = _enrollmentState.value.copy(
+                    isCapturing = false,
+                    liveRms = 0f,
+                    lastSampleQuality = "Liveness ${(antiSpoof.livenessScore * 100).toInt()}% (Rejected)",
+                    statusMessage = "Enrollment sample rejected by anti-spoofing: ${antiSpoof.summary}. Speak live into mic."
+                )
+                return@launch
+            }
+
+            val (consistent, intraSim) = VoiceLockSecurityEngine.validateEnrollmentConsistency(
+                existingSamples = enrollmentSamples,
+                candidateSample = vec
+            )
+            if (!consistent) {
+                _enrollmentState.value = _enrollmentState.value.copy(
+                    isCapturing = false,
+                    liveRms = 0f,
+                    lastSampleQuality = "Mismatch (${(intraSim * 100).toInt()}%)",
+                    statusMessage = "Sample differed from previous samples (${(intraSim * 100).toInt()}%). Re-record step ${step + 1} cleanly."
                 )
                 return@launch
             }
 
             enrollmentSamples.add(vec)
-            if (enrollmentSamples.size >= 3) {
+            val livenessPct = (antiSpoof.livenessScore * 100).toInt().coerceIn(0, 100)
+            if (enrollmentSamples.size >= total) {
+                val preset = if (settings.value.voiceLockStrictMode) VoiceLockPreset.STRICT else VoiceLockPreset.BALANCED
                 val merged = VoicePrintEngine.averageVectors(enrollmentSamples)
-                repository.saveOwnerVoiceProfile(merged, enrollmentSamples.size)
+                val stdDevs = VoicePrintEngine.computeFeatureStdDevs(enrollmentSamples, merged)
+                val calibratedThresh = VoiceLockSecurityEngine.calibrateEnrollmentThreshold(enrollmentSamples, preset)
+                val savedCount = enrollmentSamples.size
+                repository.saveOwnerVoiceProfile(
+                    vector = merged,
+                    sampleCount = savedCount,
+                    stdDevs = stdDevs,
+                    calibratedThreshold = calibratedThresh
+                )
                 repository.updateOwnerVoiceLock(true)
                 enrollmentSamples.clear()
+                hasExplicitLiveScanUnlock = true
                 _speakerAuth.value = SpeakerAuthStatus(
                     isVerifying = false,
                     isSessionUnlocked = true,
                     lastSimilarityPercent = 100,
-                    message = "Owner voiceprint encrypted & enrolled."
+                    lastLivenessPercent = livenessPct,
+                    message = "VoiceLock profile encrypted • Calibrated ${(calibratedThresh * 100).toInt()}%"
                 )
                 _enrollmentState.value = VoiceEnrollmentState(
                     isCapturing = false,
                     stepIndex = 0,
+                    totalSteps = total,
+                    currentPrompt = VOICELOCK_ENROLLMENT_PHRASES.first(),
                     liveRms = 0f,
-                    statusMessage = "Enrolled 3/3 samples! Encrypted with AES-256-GCM."
+                    lastSampleQuality = "Verified $savedCount/$total • $livenessPct% liveness",
+                    statusMessage = "Enrolled $savedCount/$total phrases! AES-256-GCM encrypted & VoiceLock armed."
                 )
             } else {
                 val nextStep = enrollmentSamples.size
+                val nextPhrase = VOICELOCK_ENROLLMENT_PHRASES.getOrElse(nextStep) { phrase }
                 _enrollmentState.value = VoiceEnrollmentState(
                     isCapturing = false,
                     stepIndex = nextStep,
+                    totalSteps = total,
+                    currentPrompt = nextPhrase,
                     liveRms = 0f,
-                    statusMessage = "Sample $nextStep/3 captured. Tap Record for next phrase."
+                    lastSampleQuality = "Match ${(intraSim * 100).toInt()}% • Liveness $livenessPct%",
+                    statusMessage = "Captured $nextStep/$total! Next phrase: \"$nextPhrase\""
                 )
             }
         }
@@ -1803,50 +3259,64 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _speakerAuth.value = _speakerAuth.value.copy(
                 isVerifying = true,
-                message = "Speak your wake phrase (2s scan)..."
+                message = "Speak naturally to verify VoiceLock (2s live scan)..."
             )
             val capture = VoicePrintEngine.captureVoiceSample(durationMillis = 2000L) { rms ->
                 _speakerAuth.value = _speakerAuth.value.copy(liveRms = rms)
             }
-            val vec = capture.featureVector
-            if (vec == null) {
-                _speakerAuth.value = _speakerAuth.value.copy(
-                    isVerifying = false,
-                    liveRms = 0f,
-                    message = capture.errorMessage ?: "Voice scan too quiet."
+            val cfg = settings.value
+            val preset = if (cfg.voiceLockStrictMode) VoiceLockPreset.STRICT else VoiceLockPreset.BALANCED
+            val decision = withContext(Dispatchers.Default) {
+                VoiceLockSecurityEngine.evaluatePreParseSecurity(
+                    voiceLockEnabled = true,
+                    enrolledProfile = profile,
+                    liveCapture = capture,
+                    asrConfidence = 1.0f,
+                    preset = preset,
+                    configuredThreshold = cfg.voiceMatchThreshold,
+                    sessionAlreadyVerified = false,
+                    fromVoice = true,
+                    language = DetectedLanguage.ENGLISH
                 )
-                return@launch
             }
-
-            val score = VoicePrintEngine.cosineSimilarity(profile.featureVector, vec)
-            val pct = (score * 100).toInt().coerceIn(0, 100)
-            val threshold = settings.value.voiceMatchThreshold
-            val matched = score >= threshold
+            val simPct = decision.speakerSimilarity?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: 0
+            val livenessPct = decision.antiSpoof?.livenessScore?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: 0
+            hasExplicitLiveScanUnlock = decision.authorized
             _speakerAuth.value = SpeakerAuthStatus(
                 isVerifying = false,
-                isSessionUnlocked = matched,
-                lastSimilarityPercent = pct,
+                isSessionUnlocked = decision.authorized,
+                lastSimilarityPercent = simPct,
+                lastLivenessPercent = livenessPct,
+                lastGateDecision = decision,
                 liveRms = 0f,
-                message = if (matched) "Owner verified ($pct%)." else "Rejected ($pct% < ${(threshold * 100).toInt()}%)."
+                message = decision.userMessage
             )
         }
     }
 
     fun lockVoiceSession() {
+        hasExplicitLiveScanUnlock = false
+        contextManager.resetOnSecurityBoundary("VoiceLock session locked")
+        processingStatusLabel = "Locked"
         if (settings.value.ownerVoiceLockEnabled && ownerProfile.value != null) {
             _speakerAuth.value = _speakerAuth.value.copy(
                 isSessionUnlocked = false,
-                message = "Session locked."
+                lastGateDecision = null,
+                message = "VoiceLock locked on screen lock — verify speaker to unlock."
             )
         }
+        refreshContextDashboard()
     }
 
     fun deleteOwnerVoiceprint() {
         viewModelScope.launch {
             enrollmentSamples.clear()
+            hasExplicitLiveScanUnlock = false
+            contextManager.resetOnSecurityBoundary("VoiceLock profile removed")
             repository.deleteOwnerVoiceProfile()
             _enrollmentState.value = VoiceEnrollmentState()
-            _speakerAuth.value = SpeakerAuthStatus(isSessionUnlocked = true, message = "Voiceprint removed.")
+            _speakerAuth.value = SpeakerAuthStatus(isSessionUnlocked = true, message = "VoiceLock profile removed.")
+            refreshContextDashboard()
         }
     }
 
@@ -1867,7 +3337,18 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setOwnerVoiceLock(enabled: Boolean) {
-        viewModelScope.launch { repository.updateOwnerVoiceLock(enabled) }
+        viewModelScope.launch {
+            if (!enabled) hasExplicitLiveScanUnlock = false
+            repository.updateOwnerVoiceLock(enabled)
+        }
+    }
+
+    fun setVoiceLockStrictMode(strict: Boolean) {
+        viewModelScope.launch { repository.updateVoiceLockStrictMode(strict) }
+    }
+
+    fun setVoiceLockConsent(accepted: Boolean) {
+        viewModelScope.launch { repository.updateVoiceLockConsent(accepted) }
     }
 
     fun isDeviceScreenLockSet(): Boolean {
@@ -1926,7 +3407,13 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     fun wipeAllVaultData() {
         viewModelScope.launch {
             commandCache.clear()
+            enrollmentSamples.clear()
+            hasExplicitLiveScanUnlock = false
+            pendingStepUpCommand = null
             _pendingConfirmation.value = null
+            contextManager.resetOnSecurityBoundary("Vault wiped")
+            currentCommandLabel = "None"
+            processingStatusLabel = "Ready"
             repository.wipeAllVaultData()
             repository.setPermittedApps(emptySet())
             _lastExecution.value = null
@@ -1935,6 +3422,78 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 isSessionUnlocked = true,
                 message = "Vault wiped cleanly."
             )
+            refreshContextDashboard()
+        }
+    }
+
+    fun clearConversationContext() {
+        contextManager.clear()
+        currentCommandLabel = "None"
+        processingStatusLabel = "Context cleared"
+        refreshContextDashboard()
+    }
+
+    private fun refreshContextDashboard() {
+        val sp = speechState.value
+        val listenLabel = when {
+            sp.isListening || sp.isMicHardwareActive -> "Listening"
+            sp.phase == VoicePipelinePhase.VERIFYING_SPEAKER -> "Verifying"
+            sp.phase == VoicePipelinePhase.UNDERSTANDING -> "Understanding"
+            sp.phase == VoicePipelinePhase.EXECUTING -> "Executing"
+            sp.phase == VoicePipelinePhase.SPEAKING -> "Speaking"
+            else -> "Standby"
+        }
+        val cfg = settings.value
+        val hasProfile = ownerProfile.value != null
+        val vlLabel = when {
+            !cfg.ownerVoiceLockEnabled -> "Open Mode"
+            !hasProfile -> "Not Enrolled"
+            _speakerAuth.value.isSessionUnlocked -> "Verified"
+            else -> "Locked"
+        }
+        _contextDashboard.value = contextManager.buildDashboardState(
+            listeningStatus = listenLabel,
+            voiceLockStatus = vlLabel,
+            processingStatus = processingStatusLabel,
+            isInternetAvailable = _isInternetAvailable.value,
+            accessibilityActive = NexusAccessibilityService.isConnected(),
+            currentCommandOverride = currentCommandLabel.takeIf { it != "None" }
+        )
+    }
+
+    private fun checkInternetOnline(): Boolean {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun registerConnectivityMonitor() {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                _isInternetAvailable.value = true
+                refreshContextDashboard()
+            }
+
+            override fun onLost(network: Network) {
+                _isInternetAvailable.value = checkInternetOnline()
+                refreshContextDashboard()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                _isInternetAvailable.value =
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                refreshContextDashboard()
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
         }
     }
 
@@ -1944,6 +3503,10 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         is NexusCommand.WhatsAppMessage -> "${SocialPlatform.fromId(cmd.platform).displayName} • ${cmd.recipientQuery}"
         is NexusCommand.MessageDraftNeeded -> "${SocialPlatform.fromId(cmd.platform).displayName} Draft • ${cmd.recipientQuery}"
         is NexusCommand.MessageFollowUp -> "Message Follow-up • ${cmd.action.name}"
+        is NexusCommand.WhatsAppStatusControl -> "WhatsApp Status • ${cmd.action.label}"
+        is NexusCommand.WhatsAppMediaCommand -> "WhatsApp Media • ${cmd.action.label}"
+        is NexusCommand.InstagramControl -> "Instagram • ${cmd.action.label}"
+        is NexusCommand.ContextualAction -> "Context • ${cmd.action.label}"
         is NexusCommand.SnapchatSelfieFilter -> "Snapchat • ${cmd.filterStyle}"
         is NexusCommand.SystemControl -> "System • ${cmd.target.displayName}"
         is NexusCommand.OpenApp -> "Launch • ${cmd.appQuery}"
@@ -1957,11 +3520,16 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         is NexusCommand.CancelAction -> "Cancel"
         is NexusCommand.ClarificationNeeded -> "Clarification"
         is NexusCommand.ConversationalReply -> "Assistant Reply"
+        is NexusCommand.SensitiveActionRequest -> "Sensitive Auth • ${cmd.actionType}"
         is NexusCommand.LegalBlocked -> "Blocked • Safety Guard"
         is NexusCommand.Unknown -> "Unparsed Input"
     }
 
     override fun onCleared() {
+        networkCallback?.let { cb ->
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
         speechEngine.destroy()
         voiceOutput.release()
         gestureController.release()

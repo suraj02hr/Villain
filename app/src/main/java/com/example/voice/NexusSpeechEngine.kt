@@ -9,27 +9,35 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 private const val SPEECH_TAG = "NexusSpeechEngine"
 
-enum class VoicePipelinePhase {
-    IDLE,
-    LISTENING,
-    PROCESSING,
-    AWAITING_CONFIRMATION,
-    SPEAKING,
-    SUCCESS,
-    ERROR
+enum class VoicePipelinePhase(val badgeLabel: String) {
+    IDLE("READY"),
+    LISTENING("LISTENING"),
+    VERIFYING_SPEAKER("VERIFYING SPEAKER"),
+    UNDERSTANDING("UNDERSTANDING"),
+    EXECUTING("EXECUTING"),
+    AWAITING_CONFIRMATION("AWAITING CONFIRMATION"),
+    SPEAKING("SPEAKING"),
+    COMPLETED("COMPLETED"),
+    REJECTED("REJECTED")
 }
 
 data class SpeechRecognitionOutcome(
     val bestText: String,
     val alternatives: List<String>,
     val confidence: Float,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val liveAcousticCapture: AcousticCaptureResult? = null
 )
 
 data class SpeechErrorRecord(
@@ -41,6 +49,7 @@ data class SpeechErrorRecord(
 
 data class SpeechEngineState(
     val isListening: Boolean = false,
+    val isMicHardwareActive: Boolean = false,
     val phase: VoicePipelinePhase = VoicePipelinePhase.IDLE,
     val partialText: String = "",
     val rmsNormalized: Float = 0f,
@@ -53,13 +62,16 @@ data class SpeechEngineState(
 )
 
 /**
- * Real-time Android SpeechRecognizer engine tuned for Indian English (en-IN) & Hindi (hi-IN).
+ * Real-time Android SpeechRecognizer + parallel VoiceLock acoustic coordinator
+ * tuned for Indian English (en-IN), Hindi (hi-IN), and Hinglish.
+ *
  * Features:
- * - Pre-warmed Binder connection & debounced session guard (prevents duplicate listening).
- * - Partial streaming results for immediate UI responsiveness & timeout recovery.
- * - N-best hypotheses + Android CONFIDENCE_SCORES forwarding.
- * - Natural pause tolerance & automatic transient busy/offline fallback recovery.
- * - Non-PII error logging (never stores private audio).
+ * - Single coordinated mic lifecycle (never spawns overlapping sessions).
+ * - Optional parallel `ParallelAudioTap` during listening so ASR + speaker biometric +
+ *   anti-spoofing run concurrently on background threads without blocking UI.
+ * - Live partial streaming results with intelligent endpointing tolerances.
+ * - N-best hypotheses + CONFIDENCE_SCORES + automatic transient error / offline recovery.
+ * - Guaranteed memory buffer wiping when listening completes or aborts.
  */
 class NexusSpeechEngine(
     private val context: Context,
@@ -68,6 +80,8 @@ class NexusSpeechEngine(
     private val onNeedActivityFallback: (Intent) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val parallelAudioTap = ParallelAudioTap()
 
     private val _state = MutableStateFlow(
         SpeechEngineState(
@@ -78,6 +92,7 @@ class NexusSpeechEngine(
 
     private var recognizer: SpeechRecognizer? = null
     private var currentLanguagePref: String = "AUTO"
+    private var currentVoiceLockTapEnabled: Boolean = false
     private var lastPartialText: String = ""
     private var hasDispatchedSessionResult: Boolean = false
     private var retriedBusy: Boolean = false
@@ -90,21 +105,27 @@ class NexusSpeechEngine(
         ensureRecognizer()
     }
 
-    fun startListening(languagePref: String = "AUTO") {
+    fun startListening(
+        languagePref: String = "AUTO",
+        enableParallelVoiceLockTap: Boolean = false
+    ) {
         val now = System.currentTimeMillis()
-        // Debounce rapid double-taps (< 320ms) and avoid overlapping sessions
+        // Debounce rapid double-taps (< 320ms) and avoid overlapping mic sessions
         if ((now - lastStartTriggerMs) < 320L && _state.value.isListening) return
         lastStartTriggerMs = now
         currentLanguagePref = languagePref
+        currentVoiceLockTapEnabled = enableParallelVoiceLockTap
 
-        // Stop any active TextToSpeech before opening the microphone
+        // Interrupt any active TTS before opening microphone
         onBeforeStartListening()
+        parallelAudioTap.stopAndWipeRaw()
 
         val localeTag = resolveLocaleTag(languagePref)
 
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             _state.value = _state.value.copy(
                 isListening = false,
+                isMicHardwareActive = false,
                 phase = VoicePipelinePhase.LISTENING,
                 activeLocaleTag = localeTag,
                 isRecognizerAvailable = false,
@@ -128,11 +149,17 @@ class NexusSpeechEngine(
 
         _state.value = _state.value.copy(
             isListening = true,
+            isMicHardwareActive = true,
             phase = VoicePipelinePhase.LISTENING,
             partialText = "",
             activeLocaleTag = localeTag,
             errorMessage = null
         )
+
+        if (enableParallelVoiceLockTap) {
+            // Start non-blocking ephemeral PCM capture on Dispatchers.IO in parallel with ASR
+            parallelAudioTap.start(engineScope)
+        }
 
         runCatching {
             sr.cancel()
@@ -140,9 +167,11 @@ class NexusSpeechEngine(
         }.onFailure { err ->
             Log.e(SPEECH_TAG, "Failed to start SpeechRecognizer", err)
             recordError(-1, "Start failed: ${err.javaClass.simpleName}")
+            parallelAudioTap.stopAndWipeRaw()
             destroyRecognizer()
             _state.value = _state.value.copy(
                 isListening = false,
+                isMicHardwareActive = false,
                 phase = VoicePipelinePhase.IDLE,
                 rmsNormalized = 0f
             )
@@ -169,6 +198,7 @@ class NexusSpeechEngine(
         override fun onReadyForSpeech(params: Bundle?) {
             _state.value = _state.value.copy(
                 isListening = true,
+                isMicHardwareActive = true,
                 phase = VoicePipelinePhase.LISTENING,
                 errorMessage = null
             )
@@ -186,7 +216,13 @@ class NexusSpeechEngine(
         override fun onEndOfSpeech() {
             _state.value = _state.value.copy(
                 isListening = false,
-                phase = if (!hasDispatchedSessionResult) VoicePipelinePhase.PROCESSING else _state.value.phase,
+                isMicHardwareActive = false,
+                phase = if (!hasDispatchedSessionResult) {
+                    if (currentVoiceLockTapEnabled) VoicePipelinePhase.VERIFYING_SPEAKER
+                    else VoicePipelinePhase.UNDERSTANDING
+                } else {
+                    _state.value.phase
+                },
                 rmsNormalized = 0f
             )
         }
@@ -202,6 +238,7 @@ class NexusSpeechEngine(
                                 buildRecognizerIntent(currentLanguagePref, preferOffline = retriedOfflineOnNetworkError)
                             )
                         }.onFailure {
+                            parallelAudioTap.stopAndWipeRaw()
                             recordError(error, "Busy retry failed")
                         }
                     }
@@ -209,7 +246,6 @@ class NexusSpeechEngine(
                 return
             }
 
-            // Network outage/timeout recovery: attempt once with offline speech pack before failing
             if ((error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) &&
                 !retriedOfflineOnNetworkError &&
                 lastPartialText.length < 2
@@ -222,7 +258,6 @@ class NexusSpeechEngine(
                 }
             }
 
-            // Partial transcript recovery on timeout / no-match when user already spoke usable tokens
             if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
                 lastPartialText.length >= 2 &&
                 !hasDispatchedSessionResult
@@ -234,6 +269,8 @@ class NexusSpeechEngine(
                 )
                 return
             }
+
+            parallelAudioTap.stopAndWipeRaw()
 
             val shouldFallbackToSheet = error == SpeechRecognizer.ERROR_CLIENT ||
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
@@ -247,6 +284,7 @@ class NexusSpeechEngine(
                 destroyRecognizer()
                 _state.value = _state.value.copy(
                     isListening = false,
+                    isMicHardwareActive = false,
                     phase = VoicePipelinePhase.IDLE,
                     rmsNormalized = 0f,
                     errorMessage = null
@@ -261,13 +299,14 @@ class NexusSpeechEngine(
                 SpeechRecognizer.ERROR_AUDIO -> "Microphone unavailable — check audio focus and retry."
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                    "Network issue — connect to internet or enable offline Hindi/English voice pack."
+                    "Network issue — connect or use offline Hindi/English voice pack."
                 else -> "Voice recognition error ($error) — tap mic to retry."
             }
             recordError(error, msg)
             _state.value = _state.value.copy(
                 isListening = false,
-                phase = VoicePipelinePhase.ERROR,
+                isMicHardwareActive = false,
+                phase = VoicePipelinePhase.REJECTED,
                 rmsNormalized = 0f,
                 errorMessage = msg
             )
@@ -288,8 +327,10 @@ class NexusSpeechEngine(
                     confidence = topScore
                 )
             } else {
+                parallelAudioTap.stopAndWipeRaw()
                 _state.value = _state.value.copy(
                     isListening = false,
+                    isMicHardwareActive = false,
                     phase = VoicePipelinePhase.IDLE,
                     rmsNormalized = 0f
                 )
@@ -319,24 +360,38 @@ class NexusSpeechEngine(
         if (hasDispatchedSessionResult) return
         hasDispatchedSessionResult = true
         lastPartialText = ""
-        val latency = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1L)
+        val tapEnabled = currentVoiceLockTapEnabled
+
         _state.value = _state.value.copy(
             isListening = false,
-            phase = VoicePipelinePhase.PROCESSING,
+            isMicHardwareActive = false,
+            phase = if (tapEnabled) VoicePipelinePhase.VERIFYING_SPEAKER else VoicePipelinePhase.UNDERSTANDING,
             partialText = bestText,
             rmsNormalized = 0f,
             lastConfidence = confidence,
-            lastLatencyMs = latency,
             errorMessage = null
         )
-        onFinalRecognition(
-            SpeechRecognitionOutcome(
-                bestText = bestText,
-                alternatives = alternatives,
-                confidence = confidence,
-                latencyMs = latency
+
+        engineScope.launch {
+            val captureResult = if (tapEnabled) {
+                parallelAudioTap.stopExtractAndWipe()
+            } else {
+                parallelAudioTap.stopAndWipeRaw()
+                null
+            }
+            val latency = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1L)
+            _state.value = _state.value.copy(lastLatencyMs = latency)
+
+            onFinalRecognition(
+                SpeechRecognitionOutcome(
+                    bestText = bestText,
+                    alternatives = alternatives,
+                    confidence = confidence,
+                    latencyMs = latency,
+                    liveAcousticCapture = captureResult
+                )
             )
-        )
+        }
     }
 
     private fun resolveLocaleTag(languagePref: String): String = when (languagePref) {
@@ -355,16 +410,16 @@ class NexusSpeechEngine(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
             if (preferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
-            // Balanced endpointing: quick response while forgiving natural Hinglish/Hindi pauses
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 280L)
+            // Calibrated endpointing for Hindi/Hinglish/English: responsive yet avoids mid-sentence cutoff
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 820L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 600L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 300L)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak in Hindi or English...")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak naturally in Hindi, Hinglish, or English...")
         }
     }
 
@@ -372,11 +427,14 @@ class NexusSpeechEngine(
         val cleaned = matches.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
         val best = cleaned.firstOrNull().orEmpty()
         hasDispatchedSessionResult = false
+        currentVoiceLockTapEnabled = false
+        parallelAudioTap.stopAndWipeRaw()
         if (best.isNotEmpty()) {
             dispatchFinalOnce(bestText = best, alternatives = cleaned, confidence = 0.85f)
         } else {
             _state.value = _state.value.copy(
                 isListening = false,
+                isMicHardwareActive = false,
                 phase = VoicePipelinePhase.IDLE,
                 rmsNormalized = 0f
             )
@@ -385,9 +443,11 @@ class NexusSpeechEngine(
 
     fun stopListening() {
         mainHandler.removeCallbacksAndMessages(null)
+        parallelAudioTap.stopAndWipeRaw()
         runCatching { recognizer?.cancel() }
         _state.value = _state.value.copy(
             isListening = false,
+            isMicHardwareActive = false,
             phase = VoicePipelinePhase.IDLE,
             rmsNormalized = 0f
         )
@@ -407,9 +467,12 @@ class NexusSpeechEngine(
 
     fun destroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        parallelAudioTap.stopAndWipeRaw()
         destroyRecognizer()
+        engineScope.cancel()
         _state.value = _state.value.copy(
             isListening = false,
+            isMicHardwareActive = false,
             phase = VoicePipelinePhase.IDLE,
             rmsNormalized = 0f
         )

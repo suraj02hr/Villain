@@ -46,6 +46,7 @@ class NexusAssistantService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     gestureController.updateRegistration(enableProximity = false, enableWristFlick = false)
+                    _screenLockedTimestamp.value = System.currentTimeMillis()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     gestureController.updateRegistration(enableProximity = true, enableWristFlick = false)
@@ -209,6 +210,9 @@ class NexusAssistantService : Service() {
 
         private val _isServiceRunning = MutableStateFlow(false)
         val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+
+        private val _screenLockedTimestamp = MutableStateFlow(0L)
+        val screenLockedTimestamp: StateFlow<Long> = _screenLockedTimestamp.asStateFlow()
 
         fun start(context: Context) {
             val intent = Intent(context, NexusAssistantService::class.java)
