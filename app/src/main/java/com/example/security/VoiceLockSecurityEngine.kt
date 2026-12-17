@@ -17,8 +17,8 @@ enum class VoiceLockSecurityLayer(val layerNumber: Int, val label: String) {
 }
 
 enum class VoiceLockPreset(val label: String, val baseThreshold: Float, val minLiveness: Float) {
-    BALANCED("Balanced (76%)", 0.76f, 0.58f),
-    STRICT("Strict (84%)", 0.84f, 0.66f)
+    BALANCED("Balanced (74%)", 0.74f, 0.54f),
+    STRICT("Strict (82%)", 0.82f, 0.62f)
 }
 
 data class VoiceLockLayerOutcome(
@@ -493,13 +493,14 @@ object VoiceLockSecurityEngine {
         if (existingSamples.isEmpty()) return true to 1.0f
         val centroid = VoicePrintEngine.averageVectors(existingSamples)
         val sim = VoicePrintEngine.cosineSimilarity(centroid, candidateSample)
-        // Intra-speaker utterances across varied phrases should correlate >= 0.68
-        return (sim >= 0.68f) to sim
+        // Intra-speaker utterances across varied Hindi/English phrases should correlate >= 0.62
+        return (sim >= 0.62f) to sim
     }
 
     /**
      * Calibrates an enrollment threshold based on measured intra-speaker sample similarity
-     * and chosen security preset, strictly clamped above MIN_ALLOWED_THRESHOLD.
+     * and chosen security preset, strictly clamped within preset bounds so Balanced mode never
+     * silently locks into an overly strict 90%+ gate.
      */
     fun calibrateEnrollmentThreshold(
         samples: List<FloatArray>,
@@ -508,9 +509,9 @@ object VoiceLockSecurityEngine {
         if (samples.size < 2) return preset.baseThreshold
         val centroid = VoicePrintEngine.averageVectors(samples)
         val minIntra = samples.minOf { VoicePrintEngine.cosineSimilarity(centroid, it) }
-        // Calibrate conservatively between preset floor and (minIntra - margin), never dropping below safe floor
-        val margin = if (preset == VoiceLockPreset.STRICT) 0.06f else 0.10f
-        val candidate = (minIntra - margin).coerceIn(preset.baseThreshold, MAX_ALLOWED_THRESHOLD)
+        val margin = if (preset == VoiceLockPreset.STRICT) 0.06f else 0.11f
+        val maxCap = (preset.baseThreshold + 0.04f).coerceAtMost(MAX_ALLOWED_THRESHOLD)
+        val candidate = (minIntra - margin).coerceIn(preset.baseThreshold, maxCap)
         return maxOf(candidate, MIN_ALLOWED_THRESHOLD)
     }
 

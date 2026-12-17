@@ -644,7 +644,7 @@ fun PrivacySecurityScreen(
                             FilterChip(
                                 selected = !settings.voiceLockStrictMode,
                                 onClick = { if (settings.voiceLockStrictMode) onSetVoiceLockStrictMode(false) },
-                                label = { Text("Balanced (76%)") },
+                                label = { Text("Balanced (74%)") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = GoldContainer,
                                     selectedLabelColor = ChampagneGold
@@ -654,7 +654,7 @@ fun PrivacySecurityScreen(
                             FilterChip(
                                 selected = settings.voiceLockStrictMode,
                                 onClick = { if (!settings.voiceLockStrictMode) onSetVoiceLockStrictMode(true) },
-                                label = { Text("Strict (84%)") },
+                                label = { Text("Strict (82%)") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = GoldContainer,
                                     selectedLabelColor = ChampagneGold

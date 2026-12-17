@@ -366,4 +366,67 @@ class NexusVoiceLockBenchmarkTest {
         val auditCmd = NexusIntentParser.parse("Open vault audit logs")
         assertTrue(auditCmd is NexusCommand.SensitiveActionRequest)
     }
+
+    @Test
+    fun volumeAndDistanceVarianceStillRecognizesEnrolledOwnerAndCapsBalancedThreshold() {
+        val enrollSamples = (1..4).map { idx ->
+            val frames = synthesizeNaturalVoiceFrames(
+                basePitchHz = 134f + idx * 1.2f,
+                formantScale = 1.02f,
+                frameCount = 24,
+                seed = 300 + idx
+            )
+            val analysis = VoicePrintEngine.analyzeFrames(frames)
+            assertNotNull(analysis.featureVector)
+            analysis.featureVector!!
+        }
+
+        val centroid = VoicePrintEngine.averageVectors(enrollSamples)
+        val stdDevs = VoicePrintEngine.computeFeatureStdDevs(enrollSamples, centroid)
+        val calibrated = VoiceLockSecurityEngine.calibrateEnrollmentThreshold(
+            enrollSamples,
+            VoiceLockPreset.BALANCED
+        )
+        assertTrue(
+            "Balanced calibration drifted too high: $calibrated",
+            calibrated in VoiceLockPreset.BALANCED.baseThreshold..(VoiceLockPreset.BALANCED.baseThreshold + 0.04f)
+        )
+
+        val profile = OwnerVoiceProfile(
+            featureVector = centroid,
+            sampleCount = 4,
+            updatedAtMillis = 1_000_000L,
+            featureStdDevs = stdDevs,
+            calibratedThreshold = calibrated,
+            embeddingVersion = 3
+        )
+
+        // Simulate speaking softly or farther from the phone (0.28x amplitude)
+        val quietOwnerFrames = synthesizeNaturalVoiceFrames(
+            basePitchHz = 135f,
+            formantScale = 1.02f,
+            frameCount = 20,
+            seed = 415
+        ).map { frame ->
+            ShortArray(frame.size) { i -> (frame[i] * 0.28f).toInt().toShort() }
+        }
+
+        val quietCapture = VoicePrintEngine.analyzeFrames(quietOwnerFrames)
+        assertNotNull("Quiet voice should still be captured by high-sensitivity mic", quietCapture.featureVector)
+        val quietGate = VoiceLockSecurityEngine.evaluatePreParseSecurity(
+            voiceLockEnabled = true,
+            enrolledProfile = profile,
+            liveCapture = quietCapture,
+            asrConfidence = 0.88f,
+            preset = VoiceLockPreset.BALANCED,
+            configuredThreshold = calibrated,
+            sessionAlreadyVerified = false,
+            fromVoice = true,
+            language = DetectedLanguage.HINGLISH
+        )
+        assertTrue(
+            "Quiet/far owner voice rejected (${quietGate.userMessage})",
+            quietGate.authorized
+        )
+    }
 }

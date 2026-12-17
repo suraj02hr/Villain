@@ -221,7 +221,6 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         }
     }
     var deviceScreenLockAvailable by remember { mutableStateOf(viewModel.isDeviceScreenLockSet()) }
-    var pendingOwnerEditAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingStepUpApprovalAction by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
 
     DisposableEffect(lifecycleOwner) {
@@ -236,17 +235,6 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val deviceCredentialLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val pending = pendingOwnerEditAction
-        pendingOwnerEditAction = null
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.unlockEditSession()
-            pending?.invoke()
-        }
-    }
-
     val stepUpCredentialLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -257,40 +245,79 @@ fun NexusRootApp(viewModel: NexusViewModel) {
 
     val launchDeviceStepUpAuth: (String, String, (Boolean) -> Unit) -> Unit = { title, subtitle, onResult ->
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val launchLegacyConfirmIntent: () -> Unit = {
+            @Suppress("DEPRECATION")
+            val confirmIntent = runCatching {
+                km?.createConfirmDeviceCredentialIntent(title, subtitle)
+            }.getOrNull()
+            if (confirmIntent != null) {
+                pendingStepUpApprovalAction = onResult
+                runCatching {
+                    stepUpCredentialLauncher.launch(confirmIntent)
+                }.onFailure {
+                    pendingStepUpApprovalAction = null
+                    onResult(false)
+                }
+            } else {
+                // No credential prompt available on this ROM; allow edit safely without crashing
+                onResult(true)
+            }
+        }
+
         if (km?.isDeviceSecure != true) {
             onResult(true)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val executor = ContextCompat.getMainExecutor(context)
-            val prompt = BiometricPrompt.Builder(context)
-                .setTitle(title)
-                .setSubtitle(subtitle)
-                .setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                )
-                .build()
-            prompt.authenticate(
-                CancellationSignal(),
-                executor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
-                        onResult(true)
-                    }
+            val bm = context.getSystemService(BiometricManager::class.java)
+            val strongOrCred = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            val weakOrCred = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
 
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                        onResult(false)
-                    }
-                }
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            val confirmIntent = km.createConfirmDeviceCredentialIntent(title, subtitle)
-            if (confirmIntent != null) {
-                pendingStepUpApprovalAction = onResult
-                stepUpCredentialLauncher.launch(confirmIntent)
-            } else {
-                onResult(true)
+            val chosenAuthenticators = when {
+                bm?.canAuthenticate(strongOrCred) == BiometricManager.BIOMETRIC_SUCCESS -> strongOrCred
+                bm?.canAuthenticate(weakOrCred) == BiometricManager.BIOMETRIC_SUCCESS -> weakOrCred
+                bm?.canAuthenticate(BiometricManager.Authenticators.DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS ->
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                else -> null
             }
+
+            if (chosenAuthenticators != null) {
+                var finished = false
+                val executor = ContextCompat.getMainExecutor(context)
+                val started = runCatching {
+                    val prompt = BiometricPrompt.Builder(context)
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setAllowedAuthenticators(chosenAuthenticators)
+                        .build()
+                    prompt.authenticate(
+                        CancellationSignal(),
+                        executor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                                if (!finished) {
+                                    finished = true
+                                    onResult(true)
+                                }
+                            }
+
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                                if (!finished) {
+                                    finished = true
+                                    onResult(false)
+                                }
+                            }
+                        }
+                    )
+                }
+                if (started.isFailure) {
+                    launchLegacyConfirmIntent()
+                }
+            } else {
+                launchLegacyConfirmIntent()
+            }
+        } else {
+            launchLegacyConfirmIntent()
         }
     }
 
@@ -301,24 +328,22 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         if (!needsGate) {
             action()
         } else {
-            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            @Suppress("DEPRECATION")
-            val confirmIntent = km?.createConfirmDeviceCredentialIntent(
+            launchDeviceStepUpAuth(
                 "Owner Verification",
                 "Confirm your phone PIN, pattern, or biometric to edit Nexus."
-            )
-            if (confirmIntent != null) {
-                pendingOwnerEditAction = action
-                deviceCredentialLauncher.launch(confirmIntent)
-            } else {
-                viewModel.unlockEditSession()
-                action()
+            ) { approved ->
+                if (approved) {
+                    viewModel.unlockEditSession()
+                    action()
+                }
             }
         }
     }
 
     val requireSecurityAuth: (String, () -> Unit) -> Unit = { reason, action ->
-        if (viewModel.isDeviceScreenLockSet()) {
+        if (isEditSessionUnlocked) {
+            action()
+        } else if (viewModel.isDeviceScreenLockSet()) {
             launchDeviceStepUpAuth("Nexus Security Check", reason) { approved ->
                 if (approved) {
                     viewModel.unlockEditSession()

@@ -53,6 +53,7 @@ import com.example.security.SecuritySelfTestResult
 import com.example.security.VoiceLockGateDecision
 import com.example.security.VoiceLockPreset
 import com.example.security.VoiceLockSecurityEngine
+import com.example.security.VoiceLockSecurityLayer
 import com.example.service.NexusAssistantService
 import com.example.voice.AcousticCaptureResult
 import com.example.voice.DesiredToggleState
@@ -658,8 +659,17 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                         ?: _speakerAuth.value.lastSimilarityPercent
                     val livPct = preGate.antiSpoof?.livenessScore?.let { (it * 100f).toInt().coerceIn(0, 100) }
                         ?: _speakerAuth.value.lastLivenessPercent
+                    val actualBiometricRejection = !preGate.authorized && (
+                        preGate.speakerSimilarity != null ||
+                            preGate.failedLayer == VoiceLockSecurityLayer.LAYER_2_ANTI_SPOOFING
+                        )
+                    val nextUnlocked = when {
+                        preGate.authorized -> true
+                        actualBiometricRejection -> false
+                        else -> _speakerAuth.value.isSessionUnlocked
+                    }
                     _speakerAuth.value = _speakerAuth.value.copy(
-                        isSessionUnlocked = preGate.authorized,
+                        isSessionUnlocked = nextUnlocked,
                         lastSimilarityPercent = simPct,
                         lastLivenessPercent = livPct,
                         lastGateDecision = preGate,
@@ -669,7 +679,12 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (!preGate.authorized) {
                     val failedLabel = preGate.failedLayer?.label ?: "VoiceLock Guard"
-                    contextManager.resetOnSecurityBoundary("Blocked by $failedLabel")
+                    if (preGate.speakerSimilarity != null ||
+                        preGate.failedLayer == VoiceLockSecurityLayer.LAYER_2_ANTI_SPOOFING
+                    ) {
+                        hasExplicitLiveScanUnlock = false
+                        contextManager.resetOnSecurityBoundary("Blocked by $failedLabel")
+                    }
                     processingStatusLabel = "Blocked ($failedLabel)"
                     refreshContextDashboard()
                     val rejectedResult = ExecutionResult(
@@ -3165,7 +3180,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 currentPrompt = phrase,
                 statusMessage = "Say (${step + 1}/$total): \"$phrase\""
             )
-            val result = VoicePrintEngine.captureVoiceSample(durationMillis = 2400L) { rms ->
+            val result = VoicePrintEngine.captureVoiceSample(durationMillis = 1900L) { rms ->
                 _enrollmentState.value = _enrollmentState.value.copy(liveRms = rms)
             }
             val vec = result.featureVector
@@ -3259,9 +3274,9 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _speakerAuth.value = _speakerAuth.value.copy(
                 isVerifying = true,
-                message = "Speak naturally to verify VoiceLock (2s live scan)..."
+                message = "Speak naturally to verify VoiceLock..."
             )
-            val capture = VoicePrintEngine.captureVoiceSample(durationMillis = 2000L) { rms ->
+            val capture = VoicePrintEngine.captureVoiceSample(durationMillis = 1700L) { rms ->
                 _speakerAuth.value = _speakerAuth.value.copy(liveRms = rms)
             }
             val cfg = settings.value

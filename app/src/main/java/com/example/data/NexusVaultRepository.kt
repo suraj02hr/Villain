@@ -56,8 +56,8 @@ data class OwnerVoiceProfile(
     val sampleCount: Int,
     val updatedAtMillis: Long,
     val featureStdDevs: FloatArray? = null,
-    val calibratedThreshold: Float = 0.76f,
-    val embeddingVersion: Int = 2
+    val calibratedThreshold: Float = 0.74f,
+    val embeddingVersion: Int = 3
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -178,12 +178,12 @@ class NexusVaultRepository(
         vector: FloatArray,
         sampleCount: Int,
         stdDevs: FloatArray? = null,
-        calibratedThreshold: Float = 0.76f
+        calibratedThreshold: Float = 0.74f
     ) {
         val vecBlob = vector.joinToString(",")
         val stdBlob = stdDevs?.joinToString(",").orEmpty()
         val safeThresh = calibratedThreshold.coerceIn(0.72f, 0.92f)
-        val serialized = "VL2|$safeThresh|$vecBlob|$stdBlob"
+        val serialized = "VL3|$safeThresh|$vecBlob|$stdBlob"
         val encrypted = crypto.encrypt(serialized)
         dao.saveOwnerProfile(
             VoiceProfileEntity(
@@ -262,8 +262,12 @@ class NexusVaultRepository(
     suspend fun updateVoiceLockStrictMode(strict: Boolean) {
         context.nexusDataStore.edit { prefs ->
             prefs[Keys.VOICELOCK_STRICT_MODE] = strict
-            val current = prefs[Keys.MATCH_THRESHOLD] ?: 0.76f
-            prefs[Keys.MATCH_THRESHOLD] = if (strict) maxOf(current, 0.84f) else current.coerceIn(0.76f, 0.92f)
+            val current = prefs[Keys.MATCH_THRESHOLD] ?: 0.74f
+            prefs[Keys.MATCH_THRESHOLD] = if (strict) {
+                maxOf(current, 0.82f)
+            } else {
+                current.coerceIn(0.74f, 0.78f)
+            }
         }
     }
 
@@ -329,9 +333,10 @@ class NexusVaultRepository(
     private fun decryptVoiceProfile(entity: VoiceProfileEntity): OwnerVoiceProfile? {
         return runCatching {
             val raw = crypto.decrypt(entity.encryptedVectorBlob)
-            if (raw.startsWith("VL2|")) {
+            if (raw.startsWith("VL3|") || raw.startsWith("VL2|")) {
+                val version = if (raw.startsWith("VL3|")) 3 else 2
                 val parts = raw.split("|")
-                val threshold = parts.getOrNull(1)?.toFloatOrNull()?.coerceIn(0.72f, 0.92f) ?: 0.76f
+                val threshold = parts.getOrNull(1)?.toFloatOrNull()?.coerceIn(0.72f, 0.92f) ?: 0.74f
                 val vec = parts.getOrNull(2).orEmpty()
                     .split(",")
                     .mapNotNull { it.toFloatOrNull() }
@@ -348,7 +353,7 @@ class NexusVaultRepository(
                     updatedAtMillis = entity.updatedAtMillis,
                     featureStdDevs = std,
                     calibratedThreshold = threshold,
-                    embeddingVersion = 2
+                    embeddingVersion = version
                 )
             } else {
                 val floats = raw.split(",").mapNotNull { it.toFloatOrNull() }.toFloatArray()
@@ -358,7 +363,7 @@ class NexusVaultRepository(
                     sampleCount = entity.sampleCount,
                     updatedAtMillis = entity.updatedAtMillis,
                     featureStdDevs = null,
-                    calibratedThreshold = 0.76f,
+                    calibratedThreshold = 0.74f,
                     embeddingVersion = 1
                 )
             }

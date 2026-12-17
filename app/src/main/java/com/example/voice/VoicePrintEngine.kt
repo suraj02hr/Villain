@@ -104,14 +104,8 @@ class ParallelAudioTap {
 
             var recorder: AudioRecord? = null
             try {
-                recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    VoicePrintEngine.SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf
-                )
-                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder = createBestRecorder(minBuf)
+                if (recorder == null) {
                     hardwareContention = true
                     return@launch
                 }
@@ -124,14 +118,21 @@ class ParallelAudioTap {
 
                 val buf = ShortArray(VoicePrintEngine.FRAME_SIZE)
                 var consecutiveZeroReads = 0
+                var flatSilentFrames = 0
                 while (isActive && isCapturing) {
                     val read = recorder.read(buf, 0, VoicePrintEngine.FRAME_SIZE)
                     if (read == VoicePrintEngine.FRAME_SIZE) {
-                        val rms = VoicePrintEngine.computeRmsDb(buf)
-                        if (rms <= -59.5f) {
+                        val rawRms = VoicePrintEngine.computeRms(buf)
+                        val rms = VoicePrintEngine.rmsToDb(rawRms)
+                        if (rawRms < 1.5) {
                             consecutiveZeroReads++
                         } else {
                             consecutiveZeroReads = 0
+                        }
+                        if (rawRms < 45.0) {
+                            flatSilentFrames++
+                        } else {
+                            flatSilentFrames = 0
                         }
                         if (rms > peakRmsDb) peakRmsDb = rms
                         val norm = ((rms + 50f) / 45f).coerceIn(0f, 1f)
@@ -149,8 +150,8 @@ class ParallelAudioTap {
                         hardwareContention = true
                         break
                     }
-                    if (consecutiveZeroReads > 45) {
-                        // Hardware HAL likely silenced secondary stream in favor of SpeechRecognizer
+                    // Detect OEM HAL silencing secondary stream fast (~384ms zeros or ~576ms dead-flat stream)
+                    if (consecutiveZeroReads >= 12 || flatSilentFrames >= 18) {
                         hardwareContention = true
                     }
                 }
@@ -187,27 +188,56 @@ class ParallelAudioTap {
         }
 
         try {
-            if (snapshot.isEmpty() || hardwareContention) {
-                val hasUsableFrames = snapshot.count { VoicePrintEngine.computeRms(it) > 220.0 } >= 4
-                if (!hasUsableFrames) {
-                    return@withContext AcousticCaptureResult(
-                        featureVector = null,
-                        peakRmsDb = peakRmsDb,
-                        voicedFrameCount = 0,
-                        errorMessage = if (hardwareContention) {
-                            "Shared microphone stream blocked by device audio HAL."
-                        } else {
-                            "No live voice audio captured during command."
-                        },
-                        hardwareContentionDetected = hardwareContention
-                    )
-                }
+            val usableFrames = snapshot.count { VoicePrintEngine.computeRms(it) > 115.0 }
+            if (snapshot.isEmpty() || (hardwareContention && usableFrames < 4)) {
+                return@withContext AcousticCaptureResult(
+                    featureVector = null,
+                    peakRmsDb = peakRmsDb,
+                    voicedFrameCount = usableFrames,
+                    errorMessage = "Shared microphone stream blocked by device audio HAL.",
+                    hardwareContentionDetected = true
+                )
+            }
+            if (usableFrames < 4) {
+                // If SpeechRecognizer captured text while secondary AudioRecord saw near-zero signal,
+                // mark as HAL contention so already-verified sessions are not falsely flagged as mismatch.
+                return@withContext AcousticCaptureResult(
+                    featureVector = null,
+                    peakRmsDb = peakRmsDb,
+                    voicedFrameCount = usableFrames,
+                    errorMessage = "No secondary acoustic signal available during shared speech capture.",
+                    hardwareContentionDetected = true
+                )
             }
             VoicePrintEngine.analyzeFrames(snapshot, peakRmsDb, hardwareContention)
         } finally {
             // Immediately wipe ephemeral raw PCM buffers from heap
             snapshot.forEach { Arrays.fill(it, 0) }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createBestRecorder(minBuf: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (src in sources) {
+            val rec = runCatching {
+                AudioRecord(
+                    src,
+                    VoicePrintEngine.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+            }.getOrNull()
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                return rec
+            }
+            runCatching { rec?.release() }
+        }
+        return null
     }
 
     fun stopAndWipeRaw() {
@@ -253,7 +283,7 @@ object VoicePrintEngine {
     const val FRAME_SIZE = 512
     const val VECTOR_DIM = 28
     private const val BAND_COUNT = 16
-    private const val MIN_VOICED_RMS = 210.0
+    private const val MIN_VOICED_RMS = 115.0
 
     // 16 Mel/Bark-spaced probe frequencies from 150 Hz to 6400 Hz
     private val bandFrequencies = floatArrayOf(
@@ -268,7 +298,7 @@ object VoicePrintEngine {
 
     @SuppressLint("MissingPermission")
     suspend fun captureVoiceSample(
-        durationMillis: Long = 2200L,
+        durationMillis: Long = 1900L,
         onRmsLevel: (Float) -> Unit = {}
     ): AcousticCaptureResult = withContext(Dispatchers.IO) {
         val minBuf = AudioRecord.getMinBufferSize(
@@ -281,14 +311,27 @@ object VoicePrintEngine {
         val collectedFrames = mutableListOf<ShortArray>()
         val frameBuffer = ShortArray(FRAME_SIZE)
         try {
-            recorder = AudioRecord(
+            val sources = intArrayOf(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf
+                MediaRecorder.AudioSource.MIC
             )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            for (src in sources) {
+                val candidate = runCatching {
+                    AudioRecord(
+                        src,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf
+                    )
+                }.getOrNull()
+                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    recorder = candidate
+                    break
+                }
+                runCatching { candidate?.release() }
+            }
+            if (recorder == null) {
                 return@withContext AcousticCaptureResult(
                     featureVector = null,
                     peakRmsDb = -60f,
@@ -299,16 +342,33 @@ object VoicePrintEngine {
 
             recorder.startRecording()
             var peakRms = -60f
-            val endTime = System.currentTimeMillis() + durationMillis
+            val startTime = System.currentTimeMillis()
+            val endTime = startTime + durationMillis
+            var voicedCount = 0
+            var trailingQuietCount = 0
 
             while (isActive && System.currentTimeMillis() < endTime) {
                 val read = recorder.read(frameBuffer, 0, FRAME_SIZE)
                 if (read == FRAME_SIZE) {
-                    val rms = computeRmsDb(frameBuffer)
+                    val rawRms = computeRms(frameBuffer)
+                    val rms = rmsToDb(rawRms)
                     if (rms > peakRms) peakRms = rms
-                    val normalizedLevel = ((rms + 50f) / 45f).coerceIn(0f, 1f)
+                    val normalizedLevel = ((rms + 52f) / 44f).coerceIn(0f, 1f)
                     onRmsLevel(normalizedLevel)
                     collectedFrames.add(frameBuffer.copyOf())
+
+                    if (rawRms > MIN_VOICED_RMS) {
+                        voicedCount++
+                        trailingQuietCount = 0
+                    } else if (voicedCount > 0) {
+                        trailingQuietCount++
+                    }
+
+                    // Smart VAD early stop once clear speech finishes so enrollment & verification feel instant
+                    val elapsed = System.currentTimeMillis() - startTime
+                    if (elapsed >= 850L && voicedCount >= 14 && trailingQuietCount >= 8) {
+                        break
+                    }
                 }
             }
 
@@ -446,9 +506,19 @@ object VoicePrintEngine {
         var clippedCount = 0L
         var dcSum = 0.0
 
+        var crestSum = 0f
+        var bandwidthSum = 0f
+
+        var rawLowTotal = 0f
+        var rawMidTotal = 0f
+        var rawHighTotal = 0f
+
         voiced.forEachIndexed { idx, pcm ->
             val len = pcm.size.coerceAtMost(FRAME_SIZE)
             val windowed = FloatArray(len)
+            val unemphWindowed = FloatArray(len)
+            val rawFloat = FloatArray(len)
+            var frameMean = 0f
             var framePeak = 0f
             for (i in 0 until len) {
                 val sampleInt = pcm[i].toInt()
@@ -458,32 +528,73 @@ object VoicePrintEngine {
                 totalSamples++
                 val s = sampleInt / 32768f
                 if (abs(s) > framePeak) framePeak = abs(s)
-                windowed[i] = s * hannWindow[i]
+                rawFloat[i] = s
+                frameMean += s
             }
+            frameMean /= len.coerceAtLeast(1)
             peakAmps.add(framePeak)
+
+            // DC removal + RMS gain normalization + vocal pre-emphasis for volume-invariant formants
+            val frameRmsNorm = (computeRms(pcm).toFloat() / 32768f).coerceAtLeast(0.004f)
+            var prevClean = 0f
+            for (i in 0 until len) {
+                val dcRemoved = (rawFloat[i] - frameMean) / frameRmsNorm
+                val preEmph = dcRemoved - 0.92f * prevClean
+                prevClean = dcRemoved
+                unemphWindowed[i] = dcRemoved * hannWindow[i] * 0.25f
+                windowed[i] = preEmph * hannWindow[i] * 0.25f
+            }
 
             var weightedFreqSum = 0f
             var totalMag = 1e-6f
             var geoLogSum = 0f
             val curMags = FloatArray(BAND_COUNT)
+            val rawMags = FloatArray(BAND_COUNT)
+            var maxBandMag = 0f
             var frameFlux = 0f
             var cumMag = 0f
 
             for (b in 0 until BAND_COUNT) {
                 val mag = computeBandMagnitude(windowed, bandFrequencies[b])
+                val rawMag = computeBandMagnitude(unemphWindowed, bandFrequencies[b])
                 curMags[b] = mag
-                val logMag = ln(1f + mag * 32f)
-                accum[b] += logMag
+                rawMags[b] = rawMag
+                if (mag > maxBandMag) maxBandMag = mag
                 weightedFreqSum += bandFrequencies[b] * mag
                 totalMag += mag
                 geoLogSum += ln(mag.coerceAtLeast(1e-6f))
+            }
+
+            // Volume-invariant zero-mean log-Mel spectral shape (CMN) across bands
+            val meanBandMag = (totalMag / BAND_COUNT).coerceAtLeast(1e-6f)
+            val logRel = FloatArray(BAND_COUNT)
+            var logRelSum = 0f
+            for (b in 0 until BAND_COUNT) {
+                val relMag = curMags[b] / meanBandMag
+                val lv = ln(relMag + 0.08f)
+                logRel[b] = lv
+                logRelSum += lv
                 if (idx > 0) {
-                    val diff = abs(mag - bandMagsPrev[b])
+                    val prevMean = bandMagsPrev.sum().coerceAtLeast(1e-6f) / BAND_COUNT
+                    val diff = abs(relMag - (bandMagsPrev[b] / prevMean))
                     frameFlux += diff
                 }
             }
+            val logRelMean = logRelSum / BAND_COUNT
+            for (b in 0 until BAND_COUNT) {
+                accum[b] += (logRel[b] - logRelMean)
+            }
             System.arraycopy(curMags, 0, bandMagsPrev, 0, BAND_COUNT)
             if (idx > 0) fluxList.add(frameFlux / BAND_COUNT)
+
+            val centroidHz = weightedFreqSum / totalMag
+            var spreadSq = 0f
+            for (b in 0 until BAND_COUNT) {
+                val df = bandFrequencies[b] - centroidHz
+                spreadSq += curMags[b] * df * df
+            }
+            bandwidthSum += (sqrt(spreadSq / totalMag) / 3200f).coerceIn(0f, 1f)
+            crestSum += (maxBandMag / meanBandMag / 6f).coerceIn(0f, 1f)
 
             // Spectral rolloff (85% cumulative energy)
             val targetCum = totalMag * 0.85f
@@ -504,6 +615,11 @@ object VoicePrintEngine {
             midBandTotal += midE
             highBandTotal += highE
 
+            // Raw (un-pre-emphasized) band energy preserves true transducer >3.6 kHz rolloff for replay detection
+            rawLowTotal += (0..4).sumOf { rawMags[it].toDouble() }.toFloat()
+            rawMidTotal += (5..10).sumOf { rawMags[it].toDouble() }.toFloat()
+            rawHighTotal += (11..15).sumOf { rawMags[it].toDouble() }.toFloat()
+
             tiltSum += ((lowE - highE) / (lowE + highE + 1e-5f))
 
             val arithMean = totalMag / BAND_COUNT
@@ -518,11 +634,11 @@ object VoicePrintEngine {
                 }
             }
             zcrSum += crossings.toFloat() / len
-            centroidSum += (weightedFreqSum / totalMag) / 6400f
+            centroidSum += centroidHz / 6400f
             frameEnergies[idx] = computeRms(pcm).toFloat() / 32768f
 
             // Fundamental pitch (F0) & harmonic strength via normalized autocorrelation (75 Hz - 350 Hz)
-            val pitchResult = estimatePitchAutocorrelation(windowed)
+            val pitchResult = estimatePitchAutocorrelation(unemphWindowed)
             if (pitchResult != null) {
                 f0Sum += pitchResult.first
                 f0Count++
@@ -534,12 +650,6 @@ object VoicePrintEngine {
         val count = voiced.size.toFloat()
         for (b in 0 until BAND_COUNT) {
             accum[b] /= count
-        }
-        val meanEnergy = frameEnergies.average().toFloat()
-        var energyVarAccum = 0f
-        for (e in frameEnergies) {
-            val d = e - meanEnergy
-            energyVarAccum += d * d
         }
 
         val fluxMean = if (fluxList.isNotEmpty()) fluxList.average().toFloat() else 0f
@@ -553,27 +663,27 @@ object VoicePrintEngine {
         val jitter = computeCyclePerturbation(pitchPeriods)
         val shimmer = computeCyclePerturbation(peakAmps)
 
-        accum[16] = zcrSum / count
-        accum[17] = centroidSum / count
-        accum[18] = sqrt(energyVarAccum / count)
-        accum[19] = meanEnergy
-        accum[20] = rolloffSum / count
-        accum[21] = (tiltSum / count + 1f) * 0.5f
-        accum[22] = (fluxMean * 18f).coerceIn(0f, 1.5f)
-        accum[23] = flatnessSum / count
-        accum[24] = ((pitchMeanHz - 75f) / 275f).coerceIn(0f, 1f)
-        accum[25] = (voiced.size.toFloat() / allFrames.size.coerceAtLeast(1)).coerceIn(0f, 1f)
-        accum[26] = (midBandTotal / (lowBandTotal + midBandTotal + 1e-5f)).coerceIn(0f, 1f)
-        accum[27] = hnrMean.coerceIn(0f, 1f)
+        accum[16] = (zcrSum / count - 0.14f) * 3.0f
+        accum[17] = (centroidSum / count - 0.28f) * 3.2f
+        accum[18] = (crestSum / count - 0.35f) * 2.0f
+        accum[19] = ((lowBandTotal / (lowBandTotal + midBandTotal + 1e-5f)) - 0.5f) * 2.2f
+        accum[20] = (rolloffSum / count - 0.45f) * 2.4f
+        accum[21] = (tiltSum / count) * 1.4f
+        accum[22] = (fluxMean - 0.25f) * 1.5f
+        accum[23] = (flatnessSum / count - 0.20f) * 2.2f
+        accum[24] = ((pitchMeanHz - 170f) / 110f).coerceIn(-1.2f, 1.5f)
+        accum[25] = (bandwidthSum / count - 0.35f) * 2.2f
+        accum[26] = ((midBandTotal / (lowBandTotal + midBandTotal + 1e-5f)) - 0.5f) * 2.2f
+        accum[27] = (hnrMean - 0.50f) * 2.0f
 
         val clippedRatio = if (totalSamples > 0) clippedCount.toFloat() / totalSamples else 0f
         val dcBiasRatio = if (totalSamples > 0) abs(dcSum / totalSamples).toFloat() / 32768f else 0f
 
         return DetailedAcousticStats(
             embedding = normalizeL2(accum),
-            lowBandEnergy = lowBandTotal / count,
-            midBandEnergy = midBandTotal / count,
-            highBandEnergy = highBandTotal / count,
+            lowBandEnergy = rawLowTotal / count,
+            midBandEnergy = rawMidTotal / count,
+            highBandEnergy = rawHighTotal / count,
             spectralFluxMean = fluxMean,
             spectralFluxStd = fluxStd,
             spectralFlatnessMean = flatnessSum / count,
@@ -687,14 +797,14 @@ object VoicePrintEngine {
 
         var zDistSum = 0f
         for (i in enrolledCentroid.indices) {
-            val std = enrolledStdDevs[i].coerceAtLeast(0.035f)
+            val std = enrolledStdDevs[i].coerceAtLeast(0.085f)
             val diff = abs(enrolledCentroid[i] - liveVector[i])
-            zDistSum += (diff / std).coerceAtMost(4.0f)
+            zDistSum += (diff / std).coerceAtMost(3.5f)
         }
         val meanZ = zDistSum / enrolledCentroid.size
-        val varianceScore = exp((-meanZ * 0.55).toDouble()).toFloat().coerceIn(0f, 1f)
+        val varianceScore = exp(-meanZ * 0.42f).coerceIn(0f, 1f)
 
-        return (cosine * 0.78f + varianceScore * 0.22f).coerceIn(0f, 1f)
+        return (cosine * 0.86f + varianceScore * 0.14f).coerceIn(0f, 1f)
     }
 
     /**
@@ -805,9 +915,12 @@ object VoicePrintEngine {
         return sqrt(sum / samples.size.coerceAtLeast(1))
     }
 
-    fun computeRmsDb(samples: ShortArray): Float {
-        val rms = computeRms(samples)
+    fun rmsToDb(rms: Double): Float {
         return if (rms <= 1.0) -60f else (20.0 * log10(rms / 32768.0)).toFloat().coerceIn(-60f, 0f)
+    }
+
+    fun computeRmsDb(samples: ShortArray): Float {
+        return rmsToDb(computeRms(samples))
     }
 
     private fun normalizeL2(v: FloatArray): FloatArray {
