@@ -102,6 +102,18 @@ class NexusVaultRepository(
         val VOICELOCK_STRICT_MODE = booleanPreferencesKey("voicelock_strict_mode")
         val VOICELOCK_CONSENT = booleanPreferencesKey("voicelock_consent_accepted")
         val PERMITTED_APPS_ENC = stringPreferencesKey("permitted_apps_encrypted")
+        val PERMITTED_APPS_INITIALIZED = booleanPreferencesKey("permitted_apps_initialized")
+        val PINNED_FAVORITES = stringPreferencesKey("pinned_favorites_v1")
+    }
+
+    val pinnedFavoritesFlow: Flow<List<String>> = context.nexusDataStore.data.map { prefs ->
+        val raw = prefs[Keys.PINNED_FAVORITES].orEmpty()
+        if (raw.isBlank()) emptyList()
+        else raw.split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .take(12)
     }
 
     val permittedAppsFlow: Flow<Set<String>> = context.nexusDataStore.data.map { prefs ->
@@ -327,6 +339,52 @@ class NexusVaultRepository(
     suspend fun setPermittedApps(packages: Set<String>) {
         context.nexusDataStore.edit { prefs ->
             prefs[Keys.PERMITTED_APPS_ENC] = if (packages.isEmpty()) "" else crypto.encrypt(packages.joinToString("|"))
+            prefs[Keys.PERMITTED_APPS_INITIALIZED] = true
+        }
+    }
+
+    suspend fun seedDefaultPermittedAppsIfNeeded(defaultPackages: Set<String>) {
+        if (defaultPackages.isEmpty()) return
+        context.nexusDataStore.edit { prefs ->
+            val initialized = prefs[Keys.PERMITTED_APPS_INITIALIZED] ?: false
+            val existingRaw = prefs[Keys.PERMITTED_APPS_ENC].orEmpty()
+            if (!initialized && existingRaw.isBlank()) {
+                prefs[Keys.PERMITTED_APPS_ENC] = crypto.encrypt(defaultPackages.joinToString("|"))
+                prefs[Keys.PERMITTED_APPS_INITIALIZED] = true
+            } else if (!initialized) {
+                prefs[Keys.PERMITTED_APPS_INITIALIZED] = true
+            }
+        }
+    }
+
+    suspend fun togglePinnedFavorite(commandText: String) {
+        val clean = commandText.trim().replace("\n", " ").take(96)
+        if (clean.isEmpty()) return
+        context.nexusDataStore.edit { prefs ->
+            val current = prefs[Keys.PINNED_FAVORITES].orEmpty()
+                .split("\n")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toMutableList()
+            val idx = current.indexOfFirst { it.equals(clean, ignoreCase = true) }
+            if (idx >= 0) {
+                current.removeAt(idx)
+            } else {
+                current.add(0, clean)
+            }
+            prefs[Keys.PINNED_FAVORITES] = current.take(12).joinToString("\n")
+        }
+    }
+
+    suspend fun removePinnedFavorite(commandText: String) {
+        val clean = commandText.trim()
+        if (clean.isEmpty()) return
+        context.nexusDataStore.edit { prefs ->
+            val updated = prefs[Keys.PINNED_FAVORITES].orEmpty()
+                .split("\n")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(clean, ignoreCase = true) }
+            prefs[Keys.PINNED_FAVORITES] = updated.joinToString("\n")
         }
     }
 

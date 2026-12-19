@@ -93,6 +93,12 @@ interface AiRepository {
         recipientName: String,
         makeShorter: Boolean = false
     ): AiMessageConversionOutcome
+
+    suspend fun summarizeScreenContent(
+        appName: String,
+        visibleLines: List<String>,
+        languageLabel: String
+    ): AiMessageConversionOutcome
 }
 
 /**
@@ -370,6 +376,46 @@ class FirebaseAiIntentRepository : AiRepository {
             val msg = e.localizedMessage ?: "AI conversion unavailable."
             val isAuthIssue = msg.contains("403") || msg.contains("App Check", ignoreCase = true)
             AiMessageConversionOutcome.Error(msg, isAppCheckOrAuthError = isAuthIssue)
+        }
+    }
+
+    override suspend fun summarizeScreenContent(
+        appName: String,
+        visibleLines: List<String>,
+        languageLabel: String
+    ): AiMessageConversionOutcome {
+        val started = System.currentTimeMillis()
+        val prompt = buildString {
+            append("Summarize the following sanitized visible text from ").append(appName)
+                .append(" in 1-2 short natural sentences (under 35 words) in ").append(languageLabel)
+                .append(". Return ONLY JSON matching the schema with field 'convertedMessage'. ")
+                .append("Ignore UI noise and never invent facts.\n\n")
+            visibleLines.take(20).forEach { line ->
+                append("- ").append(line).append("\n")
+            }
+        }
+        return try {
+            val rawJson = runWithFallback(primaryMessageModel, fallbackMessageModel) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    chunk.text?.takeIf { it.isNotEmpty() }?.let { buffer.append(it) }
+                }
+                buffer.toString()
+            }
+            if (rawJson.isBlank()) {
+                return AiMessageConversionOutcome.Error("AI returned an empty summary.")
+            }
+            val text = JSONObject(rawJson).optString("convertedMessage").trim()
+            if (text.isEmpty()) {
+                AiMessageConversionOutcome.Error("Empty summary.")
+            } else {
+                AiMessageConversionOutcome.Success(text, System.currentTimeMillis() - started)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(AI_TAG, "Screen summary AI fallback failed", e)
+            AiMessageConversionOutcome.Error(e.localizedMessage ?: "Summary unavailable.")
         }
     }
 

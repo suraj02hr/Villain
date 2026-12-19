@@ -241,7 +241,11 @@ class NexusDeviceController(private val context: Context) {
             )
             is NexusCommand.SetAlarmOrTimer -> executeAlarmOrTimer(command)
             is NexusCommand.NavigateMaps -> executeMapsNavigation(command.destination)
-            is NexusCommand.YouTubeSearch -> executeYouTubeSearch(command.query, permittedPackages)
+            is NexusCommand.YouTubeSearch -> executeYouTubeSearch(
+                query = command.query,
+                permittedPackages = permittedPackages,
+                autoPlay = command.autoPlay
+            )
             is NexusCommand.OpenCamera -> executeCamera(command.frontFacing)
             is NexusCommand.MediaAction -> executeMediaAction(command.action)
             is NexusCommand.MessageDraftNeeded -> ExecutionResult(
@@ -719,12 +723,26 @@ class NexusDeviceController(private val context: Context) {
                 openWhatsAppChatDirect(resolved.first, resolved.second)
             }
 
+            ContextualActionType.PLAY_MUSIC_SEARCH -> executeMusicSearchAndPlay(
+                query = command.inputText.orEmpty().ifBlank { command.targetEntity.orEmpty() },
+                preferredApp = command.targetApp,
+                permittedPackages = permittedPackages
+            )
+
             ContextualActionType.OPEN_FIRST_RESULT,
             ContextualActionType.FIND_ANOTHER_RESULT,
             ContextualActionType.OPEN_LATEST_POST,
             ContextualActionType.LIKE_CURRENT,
             ContextualActionType.SCROLL_NEXT,
             ContextualActionType.SCROLL_PREVIOUS,
+            ContextualActionType.OPEN_COMMENTS,
+            ContextualActionType.OPEN_PROFILE,
+            ContextualActionType.OPEN_SHARE,
+            ContextualActionType.SAVE_CURRENT,
+            ContextualActionType.PAUSE_MEDIA,
+            ContextualActionType.RESUME_MEDIA,
+            ContextualActionType.CLICK_BY_LABEL,
+            ContextualActionType.READ_AND_SUMMARIZE_SCREEN,
             ContextualActionType.TOGGLE_CURRENT_SETTING,
             ContextualActionType.NAVIGATE_BACK -> {
                 val svc = NexusAccessibilityService.getActiveInstance()
@@ -742,6 +760,11 @@ class NexusDeviceController(private val context: Context) {
                             detail = outcome.detail
                         )
                     }
+                    if (command.action == ContextualActionType.PAUSE_MEDIA ||
+                        command.action == ContextualActionType.RESUME_MEDIA
+                    ) {
+                        return executeMediaAction("PLAY_PAUSE")
+                    }
                     // Fallback for browser "Find another website" if search query exists and screen wasn't clickable
                     if (command.action == ContextualActionType.FIND_ANOTHER_RESULT &&
                         !command.inputText.isNullOrBlank()
@@ -753,6 +776,10 @@ class NexusDeviceController(private val context: Context) {
                         title = outcome.title,
                         detail = outcome.detail
                     )
+                } else if (command.action == ContextualActionType.PAUSE_MEDIA ||
+                    command.action == ContextualActionType.RESUME_MEDIA
+                ) {
+                    executeMediaAction("PLAY_PAUSE")
                 } else if (command.action == ContextualActionType.FIND_ANOTHER_RESULT &&
                     !command.inputText.isNullOrBlank()
                 ) {
@@ -1016,7 +1043,11 @@ class NexusDeviceController(private val context: Context) {
         }
     }
 
-    private fun executeYouTubeSearch(query: String, permittedPackages: Set<String>): ExecutionResult {
+    private suspend fun executeYouTubeSearch(
+        query: String,
+        permittedPackages: Set<String>,
+        autoPlay: Boolean = false
+    ): ExecutionResult {
         val ytPkg = "com.google.android.youtube"
         if (ytPkg !in permittedPackages) {
             return ExecutionResult(
@@ -1036,9 +1067,116 @@ class NexusDeviceController(private val context: Context) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (runCatching { context.startActivity(ytIntent) }.isSuccess) {
-            ExecutionResult(success = true, title = "Searching YouTube", detail = "Query: \"$query\"")
+            if (autoPlay && NexusAccessibilityService.isConnected()) {
+                val played = NexusAccessibilityService.getActiveInstance()
+                    ?.autoClickFirstYouTubeResult() == true
+                if (played) {
+                    return ExecutionResult(
+                        success = true,
+                        title = "Playing \"$query\" on YouTube",
+                        detail = "Opened and tapped the first matching YouTube video/Short."
+                    )
+                }
+            }
+            ExecutionResult(
+                success = true,
+                title = if (autoPlay) "Opened YouTube results for \"$query\"" else "Searching YouTube",
+                detail = if (autoPlay) {
+                    if (NexusAccessibilityService.isConnected()) "Could not confirm first video tap automatically — pick a video on screen."
+                    else "Enable Accessibility Control to auto-play the first YouTube video."
+                } else "Query: \"$query\""
+            )
         } else {
             executeGoogleSearch("$query youtube")
+        }
+    }
+
+    private suspend fun executeMusicSearchAndPlay(
+        query: String,
+        preferredApp: String?,
+        permittedPackages: Set<String>
+    ): ExecutionResult {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            return executeMediaAction("PLAY_PAUSE")
+        }
+        val spotifyPkg = "com.spotify.music"
+        val wantsSpotify = preferredApp.equals("Spotify", ignoreCase = true)
+        val spotifyInstalled = runCatching {
+            context.packageManager.getLaunchIntentForPackage(spotifyPkg) != null
+        }.getOrDefault(false)
+
+        if (wantsSpotify && spotifyInstalled && spotifyPkg in permittedPackages) {
+            val playFromSearch = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                setPackage(spotifyPkg)
+                putExtra(android.app.SearchManager.QUERY, clean)
+                putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val startedPlay = runCatching { context.startActivity(playFromSearch) }.isSuccess
+            val launched = if (startedPlay) true else {
+                val searchUri = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("spotify:search:${Uri.encode(clean)}")
+                ).apply {
+                    setPackage(spotifyPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { context.startActivity(searchUri) }.isSuccess
+            }
+            if (launched) {
+                val autoTapped = if (NexusAccessibilityService.isConnected()) {
+                    NexusAccessibilityService.getActiveInstance()?.autoPlayFirstSpotifyResult() == true
+                } else false
+                return ExecutionResult(
+                    success = true,
+                    title = if (autoTapped) "Playing \"$clean\" on Spotify" else "Opened \"$clean\" on Spotify",
+                    detail = if (autoTapped) "Started playback via Spotify." else "Spotify search opened for \"$clean\"."
+                )
+            }
+        }
+
+        // Generic music search intent fallback across installed players
+        val genericPlay = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            putExtra(android.app.SearchManager.QUERY, clean)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(genericPlay) }.isSuccess) {
+            ExecutionResult(
+                success = true,
+                title = "Playing \"$clean\"",
+                detail = "Sent play-from-search to your music app."
+            )
+        } else {
+            executeYouTubeSearch(clean, permittedPackages, autoPlay = true)
+        }
+    }
+
+    suspend fun attemptWhatsAppAutoSendIfEnabled(
+        platform: SocialPlatform,
+        recipientName: String,
+        phoneOrHandle: String?,
+        initialResult: ExecutionResult,
+        autoSendEnabled: Boolean
+    ): ExecutionResult {
+        if (!autoSendEnabled || !initialResult.success) return initialResult
+        if (platform != SocialPlatform.WHATSAPP) return initialResult
+        if (initialResult.deliveryCapability != DeliveryCapability.PREFILLED_CONVERSATION) return initialResult
+        val svc = NexusAccessibilityService.getActiveInstance()
+        if (svc == null || !NexusAccessibilityService.isConnected()) return initialResult
+        val sent = svc.autoClickWhatsAppSendButton(
+            expectedRecipient = recipientName,
+            expectedPhoneDigits = phoneOrHandle
+        )
+        return if (sent) {
+            initialResult.copy(
+                title = "Sent to $recipientName on WhatsApp",
+                detail = "Verified recipient chat and tapped Send via Accessibility Control."
+            )
+        } else {
+            initialResult.copy(
+                detail = "Opened $recipientName's chat prefilled. Could not safely verify the Send button, so please tap Send."
+            )
         }
     }
 

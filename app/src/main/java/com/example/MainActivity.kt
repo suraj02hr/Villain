@@ -194,6 +194,7 @@ fun NexusRootApp(viewModel: NexusViewModel) {
     val ownerProfile by viewModel.ownerProfile.collectAsStateWithLifecycle()
     val speechState by viewModel.speechState.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val isAgentSessionActive by viewModel.isAgentSessionActive.collectAsStateWithLifecycle()
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
     val lastPipelineLatencyMs by viewModel.lastPipelineLatencyMs.collectAsStateWithLifecycle()
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
@@ -210,6 +211,10 @@ fun NexusRootApp(viewModel: NexusViewModel) {
     val whatsappMediaState by viewModel.whatsappMediaState.collectAsStateWithLifecycle()
     val contactAliases by viewModel.contactAliases.collectAsStateWithLifecycle()
     val contextDashboard by viewModel.contextDashboard.collectAsStateWithLifecycle()
+    val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val pinnedFavorites by viewModel.pinnedFavorites.collectAsStateWithLifecycle()
+    val failedCommands by viewModel.failedCommands.collectAsStateWithLifecycle()
+    val lastCrashSnapshot by viewModel.lastCrashSnapshot.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val openAccessibilitySettings: () -> Unit = {
         runCatching {
@@ -524,7 +529,7 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             isMicLive = speechState.isMicHardwareActive,
                             isSpeaking = isSpeaking,
                             phase = speechState.phase,
-                            isAgentActive = permissions.backgroundServiceActive || speechState.isListening,
+                            isAgentActive = isAgentSessionActive || permissions.backgroundServiceActive || speechState.isListening,
                             voiceLockArmed = settings.ownerVoiceLockEnabled && ownerProfile != null,
                             partialText = speechState.partialText,
                             errorMessage = speechState.errorMessage,
@@ -703,8 +708,38 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             onOpenSuggestedChatMedia = viewModel::openSuggestedChatMedia,
                             onClearActiveMedia = viewModel::clearActiveWhatsAppMedia,
                             onOpenAccessibilitySettings = openAccessibilitySettings,
+                            diagnostics = diagnostics,
+                            onOpenOverlaySettings = {
+                                runCatching {
+                                    overlayPermissionLauncher.launch(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                    )
+                                }
+                            },
+                            onOpenBatterySettings = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }
+                            },
+                            onTestMic = viewModel::runMicDiagnosticTest,
+                            onTestAccessibility = viewModel::runAccessibilityDiagnosticTest,
                             contextDashboard = contextDashboard,
-                            onClearContext = viewModel::clearConversationContext
+                            onClearContext = viewModel::clearConversationContext,
+                            pinnedFavorites = pinnedFavorites,
+                            failedCommands = failedCommands,
+                            lastCrashSnapshot = lastCrashSnapshot,
+                            onTogglePinFavorite = viewModel::togglePinnedFavorite,
+                            onRemoveFavorite = viewModel::removePinnedFavorite,
+                            onDismissFailedCommand = viewModel::dismissFailedCommand,
+                            onClearAllFailedCommands = viewModel::clearAllFailedCommands,
+                            onDismissCrashReport = viewModel::dismissCrashReport
                         )
                     }
 
@@ -810,7 +845,7 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                         isMicLive = speechState.isMicHardwareActive,
                         isSpeaking = isSpeaking,
                         phase = speechState.phase,
-                        isAgentActive = permissions.backgroundServiceActive || speechState.isListening,
+                        isAgentActive = isAgentSessionActive || permissions.backgroundServiceActive || speechState.isListening,
                         voiceLockArmed = settings.ownerVoiceLockEnabled && ownerProfile != null,
                         partialText = speechState.partialText,
                         errorMessage = speechState.errorMessage,

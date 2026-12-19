@@ -12,6 +12,7 @@ import com.example.context.ScreenContextSnapshot
 import com.example.instagram.InstagramAction
 import com.example.instagram.InstagramScreenFeedback
 import com.example.voice.DesiredToggleState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,14 +34,16 @@ class NexusAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()
-        if (!pkg.isNullOrBlank()) {
-            currentForegroundPackage = pkg
-            val now = System.currentTimeMillis()
-            if (now - lastContextSampleMs >= CONTEXT_DEBOUNCE_MS) {
-                lastContextSampleMs = now
-                extractSanitizedScreenSnapshot(pkg)?.let { snap ->
-                    _screenContext.value = snap
+        runCatching {
+            val pkg = event?.packageName?.toString()
+            if (!pkg.isNullOrBlank() && pkg != packageName) {
+                currentForegroundPackage = pkg
+                val now = System.currentTimeMillis()
+                if (now - lastContextSampleMs >= CONTEXT_DEBOUNCE_MS) {
+                    lastContextSampleMs = now
+                    extractSanitizedScreenSnapshot(pkg)?.let { snap ->
+                        _screenContext.value = snap
+                    }
                 }
             }
         }
@@ -261,18 +264,20 @@ class NexusAccessibilityService : AccessibilityService() {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 210L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = suspendCancellableCoroutine<Boolean> { cont ->
-            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(true)
-                }
+        val ok = runCatching {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            }, null)
-            if (!dispatched && cont.isActive) cont.resume(false)
-        }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                }, null)
+                if (!dispatched && cont.isActive) cont.resume(false)
+            }
+        }.getOrDefault(false)
         return InstagramScreenFeedback(
             handled = true,
             success = ok,
@@ -768,7 +773,7 @@ class NexusAccessibilityService : AccessibilityService() {
         return extractSanitizedScreenSnapshot(pkg, root)
     }
 
-    fun performGlobalBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun performGlobalBack(): Boolean = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
 
     suspend fun executeContextualUiAction(
         action: ContextualActionType,
@@ -790,7 +795,7 @@ class NexusAccessibilityService : AccessibilityService() {
         lastActionTimestampMs = now
 
         if (action == ContextualActionType.NAVIGATE_BACK) {
-            val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+            val ok = performGlobalBack()
             return InstagramScreenFeedback(
                 handled = true,
                 success = ok,
@@ -799,7 +804,7 @@ class NexusAccessibilityService : AccessibilityService() {
             )
         }
 
-        val root = rootInActiveWindow
+        val root = runCatching { rootInActiveWindow }.getOrNull()
         val pkg = root?.packageName?.toString().orEmpty()
         if (root == null || !isPackageContextPermitted(pkg, permittedPackages)) {
             return InstagramScreenFeedback(
@@ -812,8 +817,8 @@ class NexusAccessibilityService : AccessibilityService() {
 
         val nodes = collectNodes(root)
         return when (action) {
-            ContextualActionType.SCROLL_NEXT -> performScrollGesture(forward = true, label = "Scrolled to next item")
-            ContextualActionType.SCROLL_PREVIOUS -> performScrollGesture(forward = false, label = "Scrolled to previous item")
+            ContextualActionType.SCROLL_NEXT -> performScrollGesture(forward = true, label = "Scrolled down")
+            ContextualActionType.SCROLL_PREVIOUS -> performScrollGesture(forward = false, label = "Scrolled up")
 
             ContextualActionType.LIKE_CURRENT -> handleToggleButton(
                 nodes = nodes,
@@ -824,6 +829,43 @@ class NexusAccessibilityService : AccessibilityService() {
                 inactiveLabel = "Like button",
                 actionNoun = "Item"
             )
+
+            ContextualActionType.OPEN_COMMENTS -> clickFirstMatching(
+                nodes = nodes,
+                descriptions = listOf("comment", "comments", "view all comments", "open comments", "replies"),
+                idHints = listOf("comment_button", "row_feed_button_comment", "clips_comment", "reel_comment_button", "engagement_panel_comments"),
+                successTitle = "Opened comments",
+                failDetail = "Comments button wasn't visible on the active screen."
+            )
+
+            ContextualActionType.OPEN_PROFILE -> clickFirstMatching(
+                nodes = nodes,
+                descriptions = listOf("view profile", "profile picture", "go to profile", "channel", "creator", "profile"),
+                idHints = listOf("username", "profile_name", "clips_author_username", "channel_name", "avatar", "reel_channel_bar"),
+                successTitle = "Opened profile",
+                failDetail = "Profile or channel button wasn't visible on the active screen."
+            )
+
+            ContextualActionType.OPEN_SHARE -> clickFirstMatching(
+                nodes = nodes,
+                descriptions = listOf("share", "send post", "share reel", "share video", "send"),
+                idHints = listOf("row_feed_button_share", "direct_share", "share_button", "reel_share_button"),
+                successTitle = "Opened share menu",
+                failDetail = "Share button wasn't visible on the active screen."
+            )
+
+            ContextualActionType.SAVE_CURRENT -> handleToggleButton(
+                nodes = nodes,
+                targetKeywords = listOf("add to saved", "save", "bookmark"),
+                alreadyActiveKeywords = listOf("remove from saved", "saved", "unsave", "bookmarked"),
+                wantActive = true,
+                activeLabel = "Saved",
+                inactiveLabel = "Save button",
+                actionNoun = "Item"
+            )
+
+            ContextualActionType.PAUSE_MEDIA -> handlePauseOrResume(nodes, InstagramAction.PAUSE_REEL)
+            ContextualActionType.RESUME_MEDIA -> handlePauseOrResume(nodes, InstagramAction.RESUME_REEL)
 
             ContextualActionType.OPEN_FIRST_RESULT -> handleBrowserOrListResult(nodes, indexWanted = 0)
 
@@ -862,6 +904,32 @@ class NexusAccessibilityService : AccessibilityService() {
                 }
             }
 
+            ContextualActionType.CLICK_BY_LABEL -> clickElementByLabel(
+                nodes = nodes,
+                rawLabel = targetQuery.orEmpty()
+            )
+
+            ContextualActionType.READ_AND_SUMMARIZE_SCREEN -> {
+                val lines = readSanitizedScreenSummaryLines(nodes)
+                if (lines.isEmpty()) {
+                    InstagramScreenFeedback(
+                        handled = true,
+                        success = false,
+                        title = "No readable text visible",
+                        detail = "Open a page or chat with visible text and try again."
+                    )
+                } else {
+                    val joined = lines.take(12).joinToString(" • ")
+                    InstagramScreenFeedback(
+                        handled = true,
+                        success = true,
+                        title = friendlyAppName(pkg),
+                        detail = joined,
+                        spokenSummary = lines.take(6).joinToString(". ")
+                    )
+                }
+            }
+
             ContextualActionType.TOGGLE_CURRENT_SETTING -> handleVisibleSettingSwitch(
                 nodes = nodes,
                 desiredState = desiredState ?: DesiredToggleState.TOGGLE
@@ -874,6 +942,225 @@ class NexusAccessibilityService : AccessibilityService() {
                 detail = "Complete ${action.label} on the active screen."
             )
         }
+    }
+
+    /**
+     * Captures sanitized visible non-password text lines from the currently active permitted screen
+     * for offline or Gemini summarization. Strips OTP/PIN/card-like digit sequences.
+     */
+    fun captureSanitizedScreenTextForSummary(permittedPackages: Set<String>): Pair<String, List<String>>? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg == packageName || !isPackageContextPermitted(pkg, permittedPackages)) return null
+        val lines = readSanitizedScreenSummaryLines(collectNodes(root))
+        return friendlyAppName(pkg) to lines
+    }
+
+    private fun readSanitizedScreenSummaryLines(nodes: List<AccessibilityNodeInfo>): List<String> {
+        val otpLike = Regex("\\b\\d{4,8}\\b")
+        val cardLike = Regex("(?:\\d[ -]?){13,19}")
+        val chromeNoise = setOf(
+            "home", "back", "navigate up", "more options", "search", "menu", "tab", "tabs",
+            "send", "attach", "emoji", "camera", "voice message", "type a message", "message"
+        )
+        return nodes.asSequence()
+            .filter { !it.isPassword && it.className?.toString()?.contains("EditText") != true }
+            .mapNotNull { n ->
+                val txt = n.text?.toString()?.trim().orEmpty()
+                if (txt.length !in 3..260) return@mapNotNull null
+                if (txt.lowercase() in chromeNoise) return@mapNotNull null
+                if (cardLike.containsMatchIn(txt)) return@mapNotNull null
+                val sanitized = txt.replace(otpLike, "[redacted]").replace(Regex("\\s+"), " ").trim()
+                sanitized.takeIf { it.length >= 3 }
+            }
+            .distinct()
+            .take(24)
+            .toList()
+    }
+
+    private fun clickElementByLabel(
+        nodes: List<AccessibilityNodeInfo>,
+        rawLabel: String
+    ): InstagramScreenFeedback {
+        val target = rawLabel.trim().lowercase()
+        if (target.isBlank()) {
+            return InstagramScreenFeedback(
+                handled = true,
+                success = false,
+                title = "Button label needed",
+                detail = "Say which visible button or tab to click."
+            )
+        }
+        val candidates = nodes.filter { n ->
+            !n.isPassword && findClickableAncestor(n) != null
+        }
+        val exact = candidates.firstOrNull { n ->
+            val t = n.text?.toString()?.trim()?.lowercase().orEmpty()
+            val d = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            t == target || d == target
+        }
+        val starts = exact ?: candidates.firstOrNull { n ->
+            val t = n.text?.toString()?.trim()?.lowercase().orEmpty()
+            val d = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            t.startsWith(target) || d.startsWith(target)
+        }
+        val contains = starts ?: candidates.firstOrNull { n ->
+            val t = n.text?.toString()?.trim()?.lowercase().orEmpty()
+            val d = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            t.contains(target) || d.contains(target)
+        }
+        if (contains != null && performClick(contains)) {
+            val matchedLabel = (contains.text?.toString() ?: contains.contentDescription?.toString())
+                ?.trim()?.take(40).orEmpty().ifBlank { rawLabel }
+            return InstagramScreenFeedback(
+                handled = true,
+                success = true,
+                title = "Clicked \"$matchedLabel\"",
+                detail = "Tapped the matching visible control."
+            )
+        }
+        return InstagramScreenFeedback(
+            handled = false,
+            success = false,
+            title = "\"$rawLabel\" not visible",
+            detail = "Could not find a clickable \"$rawLabel\" button on this screen."
+        )
+    }
+
+    /**
+     * Polls briefly after launching a YouTube search intent and taps the first visible video or Short.
+     */
+    suspend fun autoClickFirstYouTubeResult(maxWaitMs: Long = 3_400L): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val root = runCatching { rootInActiveWindow }.getOrNull()
+            if (root != null && root.packageName?.toString() == YOUTUBE_PACKAGE) {
+                val nodes = collectNodes(root)
+                val videoNode = nodes.firstOrNull { n ->
+                    if (n.isPassword) return@firstOrNull false
+                    val cls = n.className?.toString().orEmpty()
+                    if (cls.contains("EditText")) return@firstOrNull false
+                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
+                    val text = n.text?.toString()?.trim().orEmpty()
+                    val combined = desc.ifBlank { text }.lowercase()
+                    val id = n.viewIdResourceName?.lowercase().orEmpty()
+                    val isNoise = id.contains("search") ||
+                        id.contains("toolbar") ||
+                        id.contains("tab") ||
+                        id.contains("pivot_bar") ||
+                        id.contains("menu") ||
+                        combined.startsWith("sponsored") ||
+                        combined.startsWith("ad ") ||
+                        combined in setOf("home", "shorts", "subscriptions", "you", "library", "filters", "all", "search", "cast", "notifications")
+                    val looksLikeVideo = id.contains("video") ||
+                        id.contains("reel") ||
+                        id.contains("shorts") ||
+                        id.contains("title") ||
+                        combined.contains("views") ||
+                        combined.contains("minutes") ||
+                        combined.contains("seconds") ||
+                        combined.contains("ago") ||
+                        combined.length >= 22
+                    !isNoise && looksLikeVideo && findClickableAncestor(n) != null
+                }
+                if (videoNode != null && performClick(videoNode)) {
+                    return true
+                }
+            }
+            delay(320L)
+        }
+        return false
+    }
+
+    /**
+     * Safely polls briefly after launching a prefilled WhatsApp chat and taps the visible Send button
+     * only when the foreground app is WhatsApp/WA Business and the chat target matches cleanly.
+     */
+    suspend fun autoClickWhatsAppSendButton(
+        expectedRecipient: String,
+        expectedPhoneDigits: String? = null,
+        maxWaitMs: Long = 3_600L
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        val dedupKey = "WA_SEND|${expectedRecipient.lowercase()}|${expectedPhoneDigits.orEmpty()}"
+        if (dedupKey == lastActionKey && (now - lastActionTimestampMs) < ACTION_COOLDOWN_MS) {
+            return false
+        }
+        val recipientNorm = expectedRecipient.trim().lowercase()
+        val phoneTail = expectedPhoneDigits.orEmpty().replace(Regex("[^0-9]"), "").takeLast(7)
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val root = runCatching { rootInActiveWindow }.getOrNull()
+            val pkg = root?.packageName?.toString().orEmpty()
+            if (root != null && (pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b")) {
+                val nodes = collectNodes(root)
+                val headerMatched = nodes.any { n ->
+                    if (n.isPassword) return@any false
+                    val id = n.viewIdResourceName?.lowercase().orEmpty()
+                    val t = n.text?.toString()?.trim()?.lowercase().orEmpty()
+                    val digitsInTitle = t.replace(Regex("[^0-9]"), "")
+                    val isHeader = id.contains("conversation_contact_name") ||
+                        id.contains("toolbar") ||
+                        id.contains("contact_name") ||
+                        id.contains("title")
+                    isHeader && (
+                        (recipientNorm.length >= 2 && (t.contains(recipientNorm) || recipientNorm.contains(t) && t.length >= 2)) ||
+                            (phoneTail.length >= 7 && digitsInTitle.endsWith(phoneTail))
+                        )
+                }
+                val hasDraftText = nodes.any { n ->
+                    val id = n.viewIdResourceName?.lowercase().orEmpty()
+                    val cls = n.className?.toString().orEmpty()
+                    (id.contains("entry") || cls.contains("EditText")) &&
+                        !n.text.isNullOrBlank()
+                }
+                if (headerMatched && hasDraftText) {
+                    val sendBtn = nodes.firstOrNull { n ->
+                        val desc = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                        val id = n.viewIdResourceName?.lowercase().orEmpty()
+                        (desc == "send" || id.endsWith(":id/send") || id.contains("send_container")) &&
+                            findClickableAncestor(n) != null
+                    }
+                    if (sendBtn != null && performClick(sendBtn)) {
+                        lastActionKey = dedupKey
+                        lastActionTimestampMs = System.currentTimeMillis()
+                        return true
+                    }
+                }
+            }
+            delay(320L)
+        }
+        return false
+    }
+
+    /**
+     * Polls briefly after launching Spotify search and taps the first Play button or track row.
+     */
+    suspend fun autoPlayFirstSpotifyResult(maxWaitMs: Long = 3_400L): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val root = runCatching { rootInActiveWindow }.getOrNull()
+            if (root != null && root.packageName?.toString() == SPOTIFY_PACKAGE) {
+                val nodes = collectNodes(root)
+                val playBtn = nodes.firstOrNull { n ->
+                    val desc = n.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                    val id = n.viewIdResourceName?.lowercase().orEmpty()
+                    (desc == "play" || desc.startsWith("play ") || id.contains("play_button")) &&
+                        findClickableAncestor(n) != null
+                } ?: nodes.firstOrNull { n ->
+                    val id = n.viewIdResourceName?.lowercase().orEmpty()
+                    val t = n.text?.toString()?.trim().orEmpty()
+                    (id.contains("track") || id.contains("result") || id.contains("title")) &&
+                        t.length in 3..64 &&
+                        findClickableAncestor(n) != null
+                }
+                if (playBtn != null && performClick(playBtn)) {
+                    return true
+                }
+            }
+            delay(340L)
+        }
+        return false
     }
 
     private fun handleBrowserOrListResult(
@@ -1002,6 +1289,13 @@ class NexusAccessibilityService : AccessibilityService() {
                 }?.text?.toString()?.trim()
                 heading ?: "System Settings"
             }
+            YOUTUBE_PACKAGE -> when {
+                labels.any { it.third.contains("reel_") || it.first.contains("short") } -> "Shorts"
+                labels.any { it.first.contains("comment") || it.third.contains("engagement_panel") } -> "Comments"
+                labels.any { it.third.contains("player") || it.first.contains("pause") || it.first.contains("play video") } -> "Video Player"
+                labels.any { it.third.contains("search_edit_text") } -> "Search"
+                else -> "Home"
+            }
             in BROWSER_PACKAGES -> "Search / Browser"
             else -> "Active Screen"
         }
@@ -1009,6 +1303,8 @@ class NexusAccessibilityService : AccessibilityService() {
         val actions = buildSet {
             if (nodes.any { it.isScrollable }) add("SCROLL")
             if (labels.any { it.first == "like" || it.first.startsWith("like ") }) add("LIKE")
+            if (labels.any { it.first.contains("comment") || it.third.contains("comment") }) add("COMMENTS")
+            if (labels.any { it.first.contains("pause") || it.first.contains("play video") || it.third.contains("video_player") || it.third.contains("clips_video") }) add("PAUSE_PLAY")
             if (nodes.any { it.isCheckable }) add("TOGGLE_SWITCH")
             if (pkg in BROWSER_PACKAGES) add("OPEN_RESULT")
             add("BACK")
@@ -1048,6 +1344,7 @@ class NexusAccessibilityService : AccessibilityService() {
         "com.google.android.googlequicksearchbox" -> "Google"
         "com.android.settings" -> "Settings"
         "com.google.android.youtube" -> "YouTube"
+        SPOTIFY_PACKAGE -> "Spotify"
         "org.telegram.messenger" -> "Telegram"
         "com.snapchat.android" -> "Snapchat"
         else -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
@@ -1057,8 +1354,9 @@ class NexusAccessibilityService : AccessibilityService() {
         var cur = node
         var hops = 0
         while (cur != null && hops < 6) {
-            if (cur.isClickable) return cur
-            cur = cur.parent
+            val clickable = runCatching { cur.isClickable }.getOrDefault(false)
+            if (clickable) return cur
+            cur = runCatching { cur.parent }.getOrNull()
             hops++
         }
         return null
@@ -1066,7 +1364,9 @@ class NexusAccessibilityService : AccessibilityService() {
 
     private fun performClick(node: AccessibilityNodeInfo): Boolean {
         val clickable = findClickableAncestor(node) ?: return false
-        return clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return runCatching {
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }.getOrDefault(false)
     }
 
     private fun collectNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
@@ -1077,8 +1377,9 @@ class NexusAccessibilityService : AccessibilityService() {
             val (node, depth) = queue.removeFirst()
             result.add(node)
             if (depth < MAX_DEPTH) {
-                for (i in 0 until node.childCount) {
-                    node.getChild(i)?.let { queue.add(it to depth + 1) }
+                val count = runCatching { node.childCount }.getOrDefault(0)
+                for (i in 0 until count) {
+                    runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it to depth + 1) }
                 }
             }
         }
@@ -1087,6 +1388,8 @@ class NexusAccessibilityService : AccessibilityService() {
 
     companion object {
         const val INSTAGRAM_PACKAGE = "com.instagram.android"
+        const val YOUTUBE_PACKAGE = "com.google.android.youtube"
+        const val SPOTIFY_PACKAGE = "com.spotify.music"
         private const val ACTION_COOLDOWN_MS = 900L
         private const val CONTEXT_DEBOUNCE_MS = 180L
         private const val MAX_NODES = 280
@@ -1102,7 +1405,8 @@ class NexusAccessibilityService : AccessibilityService() {
 
         private val SYSTEM_UTILITY_PACKAGES = setOf(
             "com.android.settings",
-            "com.android.systemui"
+            "com.android.systemui",
+            YOUTUBE_PACKAGE
         ) + BROWSER_PACKAGES
 
         @Volatile

@@ -1,7 +1,9 @@
 package com.example.voice
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -13,6 +15,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -81,10 +85,14 @@ class NexusSpeechEngine(
     private val context: Context,
     private val onBeforeStartListening: () -> Unit = {},
     private val onFinalRecognition: (SpeechRecognitionOutcome) -> Unit,
-    private val onNeedActivityFallback: (Intent) -> Unit = {}
+    private val onNeedActivityFallback: (Intent) -> Unit = {},
+    private val onBackgroundError: (errorCode: Int, message: String) -> Unit = { _, _ -> }
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val engineErrorHandler = CoroutineExceptionHandler { _, err ->
+        Log.e(SPEECH_TAG, "Recovered speech coroutine error: ${err.javaClass.simpleName}")
+    }
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + engineErrorHandler)
     private val parallelAudioTap = ParallelAudioTap()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var activeFocusRequest: AudioFocusRequest? = null
@@ -100,6 +108,7 @@ class NexusSpeechEngine(
     private var isRecognizerBusy = false
     private var currentLanguagePref: String = "AUTO"
     private var currentVoiceLockTapEnabled: Boolean = false
+    private var isBackgroundOverlaySession: Boolean = false
     private var lastPartialText: String = ""
     private var hasDispatchedSessionResult: Boolean = false
     private var retriedBusy: Boolean = false
@@ -114,19 +123,41 @@ class NexusSpeechEngine(
 
     fun startListening(
         languagePref: String = "AUTO",
-        enableParallelVoiceLockTap: Boolean = false
+        enableParallelVoiceLockTap: Boolean = false,
+        fromBackgroundOverlay: Boolean = false
     ) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post {
+                startListening(languagePref, enableParallelVoiceLockTap, fromBackgroundOverlay)
+            }
+            return
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            val msg = "Microphone permission required."
+            _state.value = _state.value.copy(
+                isListening = false,
+                isMicHardwareActive = false,
+                phase = VoicePipelinePhase.REJECTED,
+                errorMessage = msg
+            )
+            onBackgroundError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS, msg)
+            return
+        }
+
         val now = System.currentTimeMillis()
         // Debounce rapid double-taps (< 320ms) and avoid overlapping mic sessions
         if ((now - lastStartTriggerMs) < 320L && _state.value.isListening) return
         lastStartTriggerMs = now
         currentLanguagePref = languagePref
         currentVoiceLockTapEnabled = enableParallelVoiceLockTap
+        isBackgroundOverlaySession = fromBackgroundOverlay
 
-        // Interrupt any active TTS and claim transient exclusive audio focus so music/Reels duck instantly
+        // Interrupt any active TTS and use gentle ducking so video playback isn't paused unnecessarily
         onBeforeStartListening()
         parallelAudioTap.stopAndWipeRaw()
-        requestTransientVoiceFocus()
+        requestTransientVoiceFocus(gentleDuckOnly = fromBackgroundOverlay)
 
         val localeTag = resolveLocaleTag(languagePref)
 
@@ -135,19 +166,27 @@ class NexusSpeechEngine(
             _state.value = _state.value.copy(
                 isListening = false,
                 isMicHardwareActive = false,
-                phase = VoicePipelinePhase.LISTENING,
+                phase = if (fromBackgroundOverlay) VoicePipelinePhase.REJECTED else VoicePipelinePhase.LISTENING,
                 activeLocaleTag = localeTag,
                 isRecognizerAvailable = false,
-                errorMessage = null
+                errorMessage = if (fromBackgroundOverlay) "Speech recognition service unavailable." else null
             )
-            onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            if (fromBackgroundOverlay) {
+                onBackgroundError(SpeechRecognizer.ERROR_CLIENT, "Speech recognition service unavailable.")
+            } else {
+                onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            }
             return
         }
 
         val sr = ensureRecognizer()
         if (sr == null) {
             abandonVoiceFocus()
-            onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            if (fromBackgroundOverlay) {
+                onBackgroundError(SpeechRecognizer.ERROR_CLIENT, "Could not initialize speech recognizer.")
+            } else {
+                onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            }
             return
         }
 
@@ -167,7 +206,6 @@ class NexusSpeechEngine(
         )
 
         if (enableParallelVoiceLockTap) {
-            // Start non-blocking ephemeral PCM capture on Dispatchers.IO in parallel with ASR
             parallelAudioTap.start(engineScope)
         }
 
@@ -190,7 +228,11 @@ class NexusSpeechEngine(
                 phase = VoicePipelinePhase.IDLE,
                 rmsNormalized = 0f
             )
-            onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            if (fromBackgroundOverlay) {
+                onBackgroundError(-1, "Background microphone start failed.")
+            } else {
+                onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            }
         }
     }
 
@@ -204,7 +246,11 @@ class NexusSpeechEngine(
     private fun ensureRecognizer(): SpeechRecognizer? {
         recognizer?.let { return it }
         val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return null
-        sr.setRecognitionListener(createListener())
+        val bound = runCatching { sr.setRecognitionListener(createListener()) }.isSuccess
+        if (!bound) {
+            runCatching { sr.destroy() }
+            return null
+        }
         recognizer = sr
         return sr
     }
@@ -309,7 +355,11 @@ class NexusSpeechEngine(
                     rmsNormalized = 0f,
                     errorMessage = null
                 )
-                onNeedActivityFallback(buildRecognizerIntent(currentLanguagePref, preferOffline = false))
+                if (isBackgroundOverlaySession) {
+                    onBackgroundError(error, "Background recognizer error ($error).")
+                } else {
+                    onNeedActivityFallback(buildRecognizerIntent(currentLanguagePref, preferOffline = false))
+                }
                 return
             }
 
@@ -326,10 +376,21 @@ class NexusSpeechEngine(
             _state.value = _state.value.copy(
                 isListening = false,
                 isMicHardwareActive = false,
-                phase = VoicePipelinePhase.REJECTED,
+                phase = if (isBackgroundOverlaySession &&
+                    (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                ) {
+                    VoicePipelinePhase.IDLE
+                } else {
+                    VoicePipelinePhase.REJECTED
+                },
                 rmsNormalized = 0f,
-                errorMessage = msg
+                errorMessage = if (isBackgroundOverlaySession &&
+                    (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                ) null else msg
             )
+            if (isBackgroundOverlaySession) {
+                onBackgroundError(error, msg)
+            }
         }
 
         override fun onResults(results: Bundle?) {
@@ -358,6 +419,9 @@ class NexusSpeechEngine(
                     phase = VoicePipelinePhase.IDLE,
                     rmsNormalized = 0f
                 )
+                if (isBackgroundOverlaySession) {
+                    onBackgroundError(SpeechRecognizer.ERROR_NO_MATCH, "No speech recognized.")
+                }
             }
         }
 
@@ -479,11 +543,16 @@ class NexusSpeechEngine(
         )
     }
 
-    private fun requestTransientVoiceFocus() {
+    private fun requestTransientVoiceFocus(gentleDuckOnly: Boolean = false) {
         val am = audioManager ?: return
+        val focusGain = if (gentleDuckOnly) {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        } else {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                val req = AudioFocusRequest.Builder(focusGain)
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -498,7 +567,7 @@ class NexusSpeechEngine(
                 am.requestAudioFocus(
                     null,
                     AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                    focusGain
                 )
             }
         }

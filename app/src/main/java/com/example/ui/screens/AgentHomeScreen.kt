@@ -34,6 +34,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
@@ -97,17 +100,23 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.context.ContextDashboardUiState
 import com.example.data.NexusSettings
+import com.example.LocalCrashSnapshot
 import com.example.gesture.DetectedGesture
 import com.example.messaging.MessageOutputStyle
 import com.example.messaging.WhatsAppMediaCandidate
 import com.example.messaging.WhatsAppMediaType
 import com.example.security.VoiceLockSecurityLayer
 import com.example.ui.ActiveWhatsAppMediaUi
+import com.example.ui.DiagnosticCheckState
+import com.example.ui.FailedCommandEntry
 import com.example.ui.LastExecutionCard
 import com.example.ui.PendingConfirmationUi
 import com.example.ui.PermissionSnapshot
 import com.example.ui.SpeakerAuthStatus
 import com.example.ui.components.AgentRenameDialog
+import com.example.ui.components.CrashRecoveryBanner
+import com.example.ui.components.FavoritesAndRetryCard
+import com.example.ui.components.SetupChecklistCard
 import com.example.ui.components.VoiceTriggerOrb
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CinzelFamily
@@ -165,8 +174,21 @@ fun AgentHomeScreen(
     onOpenSuggestedChatMedia: (String, String) -> Unit = { _, _ -> },
     onClearActiveMedia: () -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit = {},
+    diagnostics: DiagnosticCheckState = DiagnosticCheckState(),
+    onOpenOverlaySettings: () -> Unit = {},
+    onOpenBatterySettings: () -> Unit = {},
+    onTestMic: () -> Unit = {},
+    onTestAccessibility: () -> Unit = {},
     contextDashboard: ContextDashboardUiState = ContextDashboardUiState(),
     onClearContext: () -> Unit = {},
+    pinnedFavorites: List<String> = emptyList(),
+    failedCommands: List<FailedCommandEntry> = emptyList(),
+    lastCrashSnapshot: LocalCrashSnapshot? = null,
+    onTogglePinFavorite: (String) -> Unit = {},
+    onRemoveFavorite: (String) -> Unit = {},
+    onDismissFailedCommand: (String) -> Unit = {},
+    onClearAllFailedCommands: () -> Unit = {},
+    onDismissCrashReport: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandDraft by remember { mutableStateOf("") }
@@ -614,6 +636,42 @@ fun AgentHomeScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            CrashRecoveryBanner(
+                crashSnapshot = lastCrashSnapshot,
+                onDismiss = onDismissCrashReport
+            )
+
+            if (lastCrashSnapshot != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            SetupChecklistCard(
+                permissions = permissions,
+                diagnostics = diagnostics,
+                onRequestMic = onRequestMicPermission,
+                onOpenOverlaySettings = onOpenOverlaySettings,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onRequestContactsAndCall = onRequestContactsAndCall,
+                onRequestNotifications = onRequestNotificationPermission,
+                onOpenBatterySettings = onOpenBatterySettings,
+                onTestMic = onTestMic,
+                onTestAccessibility = onTestAccessibility
+            )
+
+            if (pinnedFavorites.isNotEmpty() || failedCommands.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                FavoritesAndRetryCard(
+                    favorites = pinnedFavorites,
+                    failedCommands = failedCommands,
+                    onRunCommand = onRunCommand,
+                    onRemoveFavorite = onRemoveFavorite,
+                    onDismissFailed = onDismissFailedCommand,
+                    onClearAllFailed = onClearAllFailedCommands
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
             // Instant 1-Tap Agent Task Chips with Animated Shimmer Backgrounds
             val quickTasks = remember(settings.wakeWord) {
                 listOf(
@@ -1007,6 +1065,22 @@ fun AgentHomeScreen(
                                         color = ChampagneGold
                                     )
                                 }
+                                if (exec.commandText.isNotBlank()) {
+                                    val isPinned = pinnedFavorites.any {
+                                        it.equals(exec.commandText.trim(), ignoreCase = true)
+                                    }
+                                    IconButton(
+                                        onClick = { onTogglePinFavorite(exec.commandText) },
+                                        modifier = Modifier.testTag("pin_last_command_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPinned) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = if (isPinned) "Unpin favorite command" else "Pin favorite command",
+                                            tint = if (isPinned) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
                             Text(
                                 text = exec.result.detail,
@@ -1105,6 +1179,20 @@ fun AgentHomeScreen(
                             } else if (exec.result.needsPermission != null) {
                                 FilledTonalButton(onClick = onRequestContactsAndCall) {
                                     Text("Grant Contacts & Call Access")
+                                }
+                            }
+                            if (!exec.result.success && exec.commandText.isNotBlank()) {
+                                FilledTonalButton(
+                                    onClick = { onRunCommand(exec.commandText) },
+                                    modifier = Modifier.testTag("retry_last_command_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "Retry command",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Retry Command")
                                 }
                             }
                         }

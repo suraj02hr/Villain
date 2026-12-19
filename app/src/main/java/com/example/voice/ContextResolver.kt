@@ -234,6 +234,147 @@ object ContextResolver {
             }
         }
 
+        // 3b. Active-app "Open the comments" / "Open this profile" / "Pause this video" / "Resume this video"
+        val asksComments = Regex("\\bcomments?\\b").containsMatchIn(clean) &&
+            Regex("\\b(open|show|view|kholo|khol|dikhao|dekho)\\b|^comments?$").containsMatchIn(clean)
+        if (asksComments && hasAnyContext && !context.lastAppName.isNullOrBlank()) {
+            return if (inIg) {
+                IntentAnalysis(
+                    command = NexusCommand.InstagramControl(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = InstagramAction.OPEN_COMMENTS,
+                        useCurrentContext = true
+                    ),
+                    confidence = 0.92f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = true,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+            } else {
+                IntentAnalysis(
+                    command = NexusCommand.ContextualAction(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = ContextualActionType.OPEN_COMMENTS,
+                        targetApp = context.lastAppName
+                    ),
+                    confidence = 0.90f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = true,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+            }
+        }
+
+        val asksThisProfile = Regex("\\b(?:open|view|show|go to)\\s+(?:this|the)\\s+(?:profile|channel)\\b").containsMatchIn(clean) ||
+            clean in setOf("open profile", "open this profile", "open the profile", "ye profile kholo", "is profile ko kholo")
+        if (asksThisProfile) {
+            return when {
+                inIg -> IntentAnalysis(
+                    command = NexusCommand.InstagramControl(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = InstagramAction.OPEN_CREATOR_PROFILE,
+                        useCurrentContext = true
+                    ),
+                    confidence = 0.91f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = true,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+                hasAnyContext && !context.lastAppName.isNullOrBlank() -> IntentAnalysis(
+                    command = NexusCommand.ContextualAction(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = ContextualActionType.OPEN_PROFILE,
+                        targetApp = context.lastAppName
+                    ),
+                    confidence = 0.89f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = true,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+                else -> missingContext(
+                    if (lang == DetectedLanguage.ENGLISH) {
+                        "Open a Reel, post, or video first so I know which profile to open."
+                    } else {
+                        "Pehle koi Reel, post ya video kholen taaki main uski profile khol sakoon."
+                    }
+                )
+            }
+        }
+
+        val asksPauseVideo = clean in setOf(
+            "pause this video", "pause the video", "pause video", "stop this video",
+            "is video ko roko", "video roko", "video pause karo", "pause this"
+        )
+        val asksResumeVideo = clean in setOf(
+            "resume this video", "resume the video", "resume video", "play this video",
+            "play the video", "unpause this video", "video chalao", "video resume karo", "resume this"
+        )
+        if (asksPauseVideo || asksResumeVideo) {
+            return when {
+                inIg -> IntentAnalysis(
+                    command = NexusCommand.InstagramControl(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = if (asksPauseVideo) InstagramAction.PAUSE_REEL else InstagramAction.RESUME_REEL,
+                        useCurrentContext = true
+                    ),
+                    confidence = 0.92f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = true,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+                hasAnyContext && !context.lastAppName.isNullOrBlank() -> IntentAnalysis(
+                    command = NexusCommand.ContextualAction(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = if (asksPauseVideo) ContextualActionType.PAUSE_MEDIA else ContextualActionType.RESUME_MEDIA,
+                        targetApp = context.lastAppName
+                    ),
+                    confidence = 0.90f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = true,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+                else -> IntentAnalysis(
+                    command = NexusCommand.MediaAction(raw, stripped, lang, wakeMatched, "PLAY_PAUSE"),
+                    confidence = 0.86f * asrConfidence,
+                    requiresConfirmation = false,
+                    shouldConsultAi = false,
+                    isContextDependent = false,
+                    ambiguityStatus = AmbiguityStatus.CLEAR,
+                    riskLevel = CommandRiskLevel.LOW
+                )
+            }
+        }
+
         // 4. "Find his latest post" / "Open her latest post" / "Uski latest post dikhao"
         val asksLatestPostFollowUp = Regex("\\b(latest|recent|last|newest|first)\\s+post\\b").containsMatchIn(clean) &&
             Regex("\\b(his|her|their|iski|uski|iska|uska|find|open|show|dikhao|kholo)\\b").containsMatchIn(clean)
@@ -854,6 +995,15 @@ object ContextResolver {
                     ContextualActionType.LIKE_CURRENT,
                     ContextualActionType.SCROLL_NEXT,
                     ContextualActionType.SCROLL_PREVIOUS,
+                    ContextualActionType.OPEN_COMMENTS,
+                    ContextualActionType.OPEN_PROFILE,
+                    ContextualActionType.OPEN_SHARE,
+                    ContextualActionType.SAVE_CURRENT,
+                    ContextualActionType.PAUSE_MEDIA,
+                    ContextualActionType.RESUME_MEDIA,
+                    ContextualActionType.CLICK_BY_LABEL,
+                    ContextualActionType.READ_AND_SUMMARIZE_SCREEN,
+                    ContextualActionType.PLAY_MUSIC_SEARCH,
                     ContextualActionType.TOGGLE_CURRENT_SETTING
                 )
             ) listOf("ACCESSIBILITY_SERVICE") else emptyList(),

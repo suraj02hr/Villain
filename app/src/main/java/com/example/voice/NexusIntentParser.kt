@@ -184,7 +184,8 @@ sealed interface NexusCommand {
         override val strippedText: String,
         override val language: DetectedLanguage,
         override val wakeWordMatched: Boolean,
-        val query: String
+        val query: String,
+        val autoPlay: Boolean = false
     ) : NexusCommand
 
     data class OpenCamera(
@@ -679,6 +680,21 @@ object NexusIntentParser {
         // 2. YouTube search / play commands
         parseYouTubeSearch(trimmed, stripped, language, wakeMatched)?.let {
             return enrich(IntentAnalysis(it, confidence = 0.94f * asrConfidence, requiresConfirmation = false, shouldConsultAi = false))
+        }
+
+        // 2a. Read & summarize visible screen/chat
+        parseScreenSummarize(trimmed, stripped, language, wakeMatched)?.let {
+            return enrich(IntentAnalysis(it, confidence = 0.93f * asrConfidence, requiresConfirmation = false, shouldConsultAi = false, isContextDependent = true))
+        }
+
+        // 2a2. Spotify / music search & playback
+        parseMusicSearch(trimmed, stripped, language, wakeMatched)?.let {
+            return enrich(IntentAnalysis(it, confidence = 0.93f * asrConfidence, requiresConfirmation = false, shouldConsultAi = false))
+        }
+
+        // 2a3. Click/tap any visible button by label
+        parseClickByLabel(trimmed, stripped, language, wakeMatched)?.let {
+            return enrich(IntentAnalysis(it, confidence = 0.91f * asrConfidence, requiresConfirmation = false, shouldConsultAi = false, isContextDependent = true))
         }
 
         // 2b. WhatsApp Status Control (open updates, open contact status, like, emoji react, next/prev)
@@ -1524,11 +1540,159 @@ object NexusIntentParser {
             Regex("^(?:youtube|yt)\\s+(?:pe|par|me|mein)\\s+(?:search|play|chalao)\\s+(?:for\\s+|karo\\s+)?(.+)$"),
             Regex("^(?:open\\s+)?(?:youtube|yt)\\s+(?:and\\s+)?(?:search|play|watch)\\s+(?:for\\s+)?(.+)$")
         )
+        val wantsAutoPlay = Regex("\\b(play|watch|listen|chalao|lagao|dikhao)\\b").containsMatchIn(stripped) &&
+            !Regex("^search\\b").containsMatchIn(stripped)
         for (regex in patterns) {
             regex.find(stripped)?.let { match ->
                 val q = match.groupValues[1].trim()
                 if (q.isNotBlank()) {
-                    return NexusCommand.YouTubeSearch(raw, stripped, lang, wakeMatched, q)
+                    return NexusCommand.YouTubeSearch(raw, stripped, lang, wakeMatched, q, autoPlay = wantsAutoPlay)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseScreenSummarize(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.ContextualAction? {
+        val exactOrContains = listOf(
+            "read this screen",
+            "read the screen",
+            "read screen",
+            "summarize this screen",
+            "summarize screen",
+            "summarise this screen",
+            "summarise screen",
+            "summarize this chat",
+            "summarise this chat",
+            "summarize chat",
+            "read visible messages",
+            "read this chat",
+            "read chat",
+            "read messages on screen",
+            "what is on this screen",
+            "whats on this screen",
+            "what's on this screen",
+            "what is on my screen",
+            "is screen pe kya hai",
+            "is screen par kya hai",
+            "screen padho",
+            "screen read karo",
+            "screen summarize karo",
+            "ye chat summarize karo",
+            "is chat ko summarize karo",
+            "chat summarize karo",
+            "chat padho",
+            "summary batao"
+        )
+        val matched = exactOrContains.any { stripped == it || stripped.contains(it) } ||
+            Regex("\\b(read|summarize|summarise|padho)\\b.*\\b(screen|chat|messages|page)\\b").containsMatchIn(stripped) ||
+            Regex("\\b(screen|chat|page)\\b.*\\b(summarize|summarise|summary|padho|batao)\\b").containsMatchIn(stripped)
+        if (!matched) return null
+        return NexusCommand.ContextualAction(
+            rawText = raw,
+            strippedText = stripped,
+            language = lang,
+            wakeWordMatched = wakeMatched,
+            action = ContextualActionType.READ_AND_SUMMARIZE_SCREEN
+        )
+    }
+
+    private fun parseMusicSearch(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.ContextualAction? {
+        // Avoid intercepting YouTube commands
+        if (stripped.contains("youtube") || Regex("\\byt\\b").containsMatchIn(stripped)) return null
+        if (stripped in setOf("open spotify", "spotify kholo", "spotify", "launch spotify", "play music", "pause music", "stop music", "next song", "previous song", "play", "pause")) {
+            return null
+        }
+
+        val spotifyPatterns = listOf(
+            Regex("^(?:play|search|listen to|find)\\s+(.+?)\\s+(?:on|in)\\s+spotify$"),
+            Regex("^spotify\\s+(?:pe|par|me|mein)\\s+(?:play|search|chalao|lagao)\\s+(.+)$"),
+            Regex("^spotify\\s+(?:pe|par|me|mein)\\s+(.+?)\\s+(?:chalao|play|lagao|bajao|search)(?:\\s+karo)?$"),
+            Regex("^(?:open\\s+)?spotify\\s+(?:and\\s+)?(?:play|search)\\s+(?:for\\s+)?(.+)$")
+        )
+        for (regex in spotifyPatterns) {
+            regex.find(stripped)?.let { match ->
+                val song = match.groupValues[1].trim()
+                if (song.isNotBlank()) {
+                    return NexusCommand.ContextualAction(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = ContextualActionType.PLAY_MUSIC_SEARCH,
+                        targetApp = "Spotify",
+                        inputText = song
+                    )
+                }
+            }
+        }
+
+        val genericMusicPatterns = listOf(
+            Regex("^play\\s+(?:the\\s+)?(?:song|music|track)\\s+(.+)$"),
+            Regex("^play\\s+(.+?)\\s+(?:song|music|track)$"),
+            Regex("^(.+?)\\s+(?:gaana|song|music)\\s+(?:chalao|lagao|bajao|play\\s+karo)$")
+        )
+        for (regex in genericMusicPatterns) {
+            regex.find(stripped)?.let { match ->
+                val song = match.groupValues[1].trim()
+                if (song.isNotBlank()) {
+                    return NexusCommand.ContextualAction(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = ContextualActionType.PLAY_MUSIC_SEARCH,
+                        targetApp = "Spotify",
+                        inputText = song
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseClickByLabel(
+        raw: String,
+        stripped: String,
+        lang: DetectedLanguage,
+        wakeMatched: Boolean
+    ): NexusCommand.ContextualAction? {
+        val patterns = listOf(
+            Regex("^(?:click|tap|press|hit|select)\\s+(?:on\\s+|the\\s+)?(.+?)(?:\\s+button|\\s+option|\\s+tab)?$"),
+            Regex("^(.+?)\\s+(?:button\\s+|option\\s+)?(?:pe|par)\\s+(?:click|tap|press)(?:\\s+karo|\\s+kar)?$"),
+            Regex("^(.+?)\\s+(?:button\\s+)?(?:dabao|daba\\s+do|click\\s+karo|tap\\s+karo)$")
+        )
+        val reservedTargets = setOf(
+            "this", "that", "it", "here", "back", "home", "next", "previous",
+            "like", "save", "comment", "comments", "share", "play", "pause",
+            "resume", "first result", "another result", "send", "cancel"
+        )
+        for (regex in patterns) {
+            regex.find(stripped)?.let { match ->
+                val label = match.groupValues[1]
+                    .trim()
+                    .removePrefix("on ")
+                    .removePrefix("the ")
+                    .trim()
+                if (label.length in 2..36 && label !in reservedTargets && !label.contains("whatsapp")) {
+                    return NexusCommand.ContextualAction(
+                        rawText = raw,
+                        strippedText = stripped,
+                        language = lang,
+                        wakeWordMatched = wakeMatched,
+                        action = ContextualActionType.CLICK_BY_LABEL,
+                        targetEntity = label
+                    )
                 }
             }
         }
@@ -2093,9 +2257,13 @@ object NexusIntentParser {
             return result(InstagramAction.BACK_TO_FEED, contextual = true)
         }
 
-        // Next / Previous Reel or Post
-        val isNext = Regex("\\b(next|agla|agle|scroll down|scroll next)\\b").containsMatchIn(stripped)
-        val isPrev = Regex("\\b(previous|prev|pichla|pichhla|pichle|scroll up|scroll back)\\b").containsMatchIn(stripped)
+        // Next / Previous Reel or Post (including "scroll the Reel down", "scroll reel up")
+        val isNext = Regex("\\b(next|agla|agle|scroll next)\\b").containsMatchIn(stripped) ||
+            Regex("\\bscroll\\s+(?:(?:the|this)\\s+)?(?:(?:reel|reels|post|posts)\\s+)?down\\b").containsMatchIn(stripped) ||
+            Regex("\\b(?:reel|reels|post|posts)\\s+(?:ko\\s+)?(?:neeche|niche|down)\\s+(?:scroll|swipe|karo|kar)\\b").containsMatchIn(stripped)
+        val isPrev = Regex("\\b(previous|prev|pichla|pichhla|pichle|scroll back)\\b").containsMatchIn(stripped) ||
+            Regex("\\bscroll\\s+(?:(?:the|this)\\s+)?(?:(?:reel|reels|post|posts)\\s+)?up\\b").containsMatchIn(stripped) ||
+            Regex("\\b(?:reel|reels|post|posts)\\s+(?:ko\\s+)?(?:upar|up)\\s+(?:scroll|swipe|karo|kar)\\b").containsMatchIn(stripped)
         if ((mentionsReel || mentionsPost || (inIgContext && (lastIgCtx == "REEL" || lastIgCtx == "POST"))) && (isNext || isPrev)) {
             val isPost = mentionsPost || (!mentionsReel && lastIgCtx == "POST")
             return when {
@@ -2119,9 +2287,10 @@ object NexusIntentParser {
             }
         }
 
-        // Pause / Resume Reel
+        // Pause / Resume Reel or Video inside Instagram
+        val mentionsVideo = Regex("\\bvideo\\b").containsMatchIn(stripped)
         if (Regex("\\bpause\\b").containsMatchIn(stripped) &&
-            (mentionsReel || explicitIg || (inIgContext && lastIgCtx == "REEL" && stripped != "pause"))
+            (mentionsReel || explicitIg || (inIgContext && (lastIgCtx == "REEL" || mentionsVideo) && stripped != "pause"))
         ) {
             return result(InstagramAction.PAUSE_REEL, contextual = true)
         }
@@ -2130,7 +2299,7 @@ object NexusIntentParser {
         ) {
             return result(InstagramAction.RESUME_REEL, contextual = true)
         }
-        if (mentionsReel && Regex("\\b(play|chalao)\\b").containsMatchIn(stripped)) {
+        if ((mentionsReel || (inIgContext && mentionsVideo)) && Regex("\\b(play|chalao)\\b").containsMatchIn(stripped)) {
             return result(InstagramAction.RESUME_REEL, contextual = true)
         }
 
@@ -2155,10 +2324,13 @@ object NexusIntentParser {
             }
         }
 
-        // Comments
-        if (Regex("\\bcomments?\\b").containsMatchIn(stripped) &&
-            (stripped in setOf("comments", "comments kholo", "open comments", "show comments", "comments dikhao") ||
-                mentionsReel || mentionsPost || explicitIg || inIgContext)
+        // Comments (avoid hijacking YouTube or other active apps)
+        val hasOtherActiveApp = !context.lastAppName.isNullOrBlank() && !inIgContext && !explicitIg
+        if (Regex("\\bcomments?\\b").containsMatchIn(stripped) && !hasOtherActiveApp &&
+            (stripped in setOf(
+                "comments", "comments kholo", "open comments", "open the comments",
+                "show comments", "show the comments", "comments dikhao"
+            ) || mentionsReel || mentionsPost || explicitIg || inIgContext)
         ) {
             return result(InstagramAction.OPEN_COMMENTS, contextual = true)
         }
@@ -2178,10 +2350,11 @@ object NexusIntentParser {
             return result(InstagramAction.READ_REEL_INFO, contextual = true)
         }
 
-        // Creator / Author Profile ("Iski profile kholo", "Open creator profile")
+        // Creator / Author Profile ("Iski profile kholo", "Open creator profile", "Open this profile" in Instagram)
         if (Regex("\\bprofile\\b").containsMatchIn(stripped) &&
-            Regex("\\b(creator|author|iski|uski|iska|uska|is reel|is post)\\b").containsMatchIn(stripped) &&
-            Regex("\\b(open|kholo|khol|dikhao|show|view)\\b").containsMatchIn(stripped)
+            (Regex("\\b(creator|author|iski|uski|iska|uska|is reel|is post)\\b").containsMatchIn(stripped) ||
+                ((inIgContext || explicitIg) && Regex("\\b(this|the|current)\\b").containsMatchIn(stripped))) &&
+            Regex("\\b(open|kholo|khol|dikhao|show|view|go to)\\b").containsMatchIn(stripped)
         ) {
             return result(InstagramAction.OPEN_CREATOR_PROFILE, contextual = true)
         }
