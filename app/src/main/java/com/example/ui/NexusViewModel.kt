@@ -516,7 +516,9 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 result = result,
                 sourceLabel = "App Gate"
             )
-            speakShortFeedback(result.title, DetectedLanguage.ENGLISH)
+            if (!result.success) {
+                speakCommandUnsuccessful()
+            }
         }
     }
 
@@ -704,7 +706,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                         voiceLockDecision = preGate
                     )
                     speechEngine.updatePhase(VoicePipelinePhase.REJECTED, preGate.userMessage)
-                    speakShortFeedback(preGate.spokenMessage, detectedLang)
+                    speakCommandUnsuccessful()
                     viewModelScope.launch(Dispatchers.IO) {
                         repository.logEncryptedAudit(
                             commandText = trimmed,
@@ -795,10 +797,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             is NexusCommand.ConfirmAction -> {
                                 if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
-                                    speakShortFeedback(
-                                        "Say the message you want to prepare for ${draft.selectedContactName} first.",
-                                        pending.language
-                                    )
+                                    speakCommandUnsuccessful()
                                 } else {
                                     confirmPendingAction()
                                 }
@@ -813,10 +812,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                                     MessageFollowUpAction.MAKE_SHORTER -> shortenDraftMessage()
                                     MessageFollowUpAction.SEND_IT -> {
                                         if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
-                                            speakShortFeedback(
-                                                "Say the message text first before opening ${draft.platform.displayName}.",
-                                                pending.language
-                                            )
+                                            speakCommandUnsuccessful()
                                         } else {
                                             confirmPendingAction()
                                         }
@@ -1094,7 +1090,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     lastGateDecision = postGate,
                     message = postGate.userMessage
                 )
-                speakShortFeedback(postGate.spokenMessage, command.language)
                 _deviceStepUpEvents.tryEmit(pendingReq)
                 return
             }
@@ -1128,11 +1123,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
             if (candidates.size > 1) {
-                val prompt = if (command.language == DetectedLanguage.ENGLISH) {
-                    "Multiple contacts match ${command.contactQuery}. Tap who to call."
-                } else {
-                    "${command.contactQuery} नाम से एक से ज़्यादा कॉन्टैक्ट हैं। चुनें किसे कॉल करना है।"
-                }
                 _pendingConfirmation.value = PendingConfirmationUi(
                     command = command,
                     summary = "Choose exact contact for \"${command.contactQuery}\":",
@@ -1141,27 +1131,12 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
                 _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-                speakShortFeedback(prompt, command.language)
                 return
             }
-            if (requiresConfirmation) {
-                val target = candidates.first()
-                val summary = if (command.language == DetectedLanguage.ENGLISH) {
-                    "Call ${target.first} (${target.second})? Say yes or tap Confirm."
-                } else {
-                    "${target.first} को कॉल करें? हाँ बोलें या Confirm दबाएँ।"
-                }
-                _pendingConfirmation.value = PendingConfirmationUi(
-                    command = command,
-                    summary = summary,
-                    language = command.language,
-                    candidates = listOf(target)
-                )
-                speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
-                _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-                speakShortFeedback(summary, command.language)
-                return
-            }
+            val target = candidates.first()
+            val callRes = deviceController.executeDirectCall(target.first, target.second)
+            finishExecution(rawText, command, callRes, confidence, sourceLabel, startedMs, "", postGate)
+            return
         }
 
         if (command is NexusCommand.MessageDraftNeeded) {
@@ -1226,25 +1201,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (command is NexusCommand.InstagramControl) {
-            val isDestructive = command.action == InstagramAction.UNFOLLOW_ACCOUNT ||
-                command.action == InstagramAction.RESTORE_ARCHIVED_POST
-            if (requiresConfirmation || (isDestructive && !isDeviceScreenLockSet() && !stepUpVerified)) {
-                val targetSuffix = command.targetQuery?.let { " ($it)" }.orEmpty()
-                val confirmText = if (command.language == DetectedLanguage.ENGLISH) {
-                    "Confirm ${command.action.label}$targetSuffix? Say yes or tap Confirm."
-                } else {
-                    "${command.action.label}$targetSuffix कन्फर्म करें? हाँ बोलें या Confirm दबाएँ।"
-                }
-                _pendingConfirmation.value = PendingConfirmationUi(
-                    command = command,
-                    summary = confirmText,
-                    language = command.language
-                )
-                speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
-                _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-                speakShortFeedback(confirmText, command.language)
-                return
-            }
             val (igResult, igCtx) = deviceController.executeInstagramControl(
                 command = command,
                 encryptedAliases = contactAliases.value,
@@ -1462,19 +1418,11 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             )
             speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
             _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-            val prompt = if (isAmbiguous) {
-                "Multiple contacts match $recipientQuery. Pick who to message on ${platform.displayName}."
-            } else if (command.language == DetectedLanguage.ENGLISH) {
-                "What message should I send to $selectedName on ${platform.displayName}?"
-            } else {
-                "${platform.displayName} par $selectedName ko kya message bhejna hai?"
-            }
-            speakShortFeedback(prompt, command.language)
             return
         }
 
         // Automatic one-shot path: verify app & recipient, skip draft preview/confirm, preserve raw text unless conversion requested
-        if (settings.value.autoSendMessagesEnabled) {
+        run {
             if (!isInstalled) {
                 finishExecution(
                     rawText = "${platform.displayName} -> $recipientQuery",
@@ -1555,12 +1503,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
                 _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-                val disambigPrompt = if (command.language == DetectedLanguage.ENGLISH) {
-                    "Multiple contacts match $recipientQuery. Which one should I message?"
-                } else {
-                    "$recipientQuery नाम से एक से ज़्यादा कॉन्टैक्ट हैं। किसे मैसेज करना है?"
-                }
-                speakShortFeedback(disambigPrompt, command.language)
                 return
             }
 
@@ -1575,88 +1517,14 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 sourceLabel = "${platform.displayName} Auto-Bridge",
                 startedMs = startedMs
             )
-            return
         }
-
-        // Manual Draft Preview Mode (when user disables Auto-Send setting)
-        val initialLocal = if (explicitStyleRequested) {
-            LocalMessageStyleConverter.convertOffline(rawMessage, targetStyle)
-        } else {
-            rawMessage.trim()
-        }
-        val shouldUseAi = explicitStyleRequested &&
-            (LocalMessageStyleConverter.needsConversion(rawMessage, targetStyle) || targetStyle != MessageOutputStyle.HINGLISH)
-
-        _pendingConfirmation.value = PendingConfirmationUi(
-            command = command,
-            summary = if (isAmbiguous) {
-                "Multiple contacts match \"$recipientQuery\". Choose the recipient before opening ${platform.displayName}."
-            } else {
-                "Confirm ${platform.displayName} ${targetStyle.label} message for $selectedName:"
-            },
-            language = command.language,
-            candidates = candidates.take(4),
-            messageDraft = PendingMessageDraftMeta(
-                platform = platform,
-                recipientQuery = recipientQuery,
-                selectedContactName = selectedName,
-                phoneOrHandle = selectedHandle,
-                rawMessage = rawMessage,
-                preparedMessage = initialLocal,
-                style = targetStyle,
-                isConverting = shouldUseAi,
-                awaitingDictationForBody = false,
-                isPlatformInstalled = isInstalled,
-                capabilityNote = capabilityNote,
-                explicitStyleRequested = explicitStyleRequested
-            )
-        )
-        speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
-
-        val finalMessage = if (shouldUseAi) {
-            val aiOutcome = withContext(Dispatchers.IO) {
-                aiRepository.convertSocialMessage(
-                    rawMessage = rawMessage,
-                    targetStyle = targetStyle,
-                    platformName = platform.displayName,
-                    recipientName = selectedName,
-                    makeShorter = false
-                )
-            }
-            when (aiOutcome) {
-                is AiMessageConversionOutcome.Success -> aiOutcome.convertedMessage
-                is AiMessageConversionOutcome.Error -> initialLocal
-            }
-        } else {
-            initialLocal
-        }
-
-        val activePending = _pendingConfirmation.value
-        val activeDraft = activePending?.messageDraft
-        if (activeDraft != null && activeDraft.rawMessage == rawMessage && activeDraft.platform == platform) {
-            _pendingConfirmation.value = activePending.copy(
-                messageDraft = activeDraft.copy(
-                    preparedMessage = finalMessage,
-                    isConverting = false
-                )
-            )
-        }
-        _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-
-        val spokenPrompt = when {
-            isAmbiguous -> "Multiple contacts match $recipientQuery. Select who to message on ${platform.displayName}."
-            !isInstalled -> "${platform.displayName} is not installed on this device."
-            else -> "Prepared ${targetStyle.label} message for $selectedName on ${platform.displayName}. Say Send it or Cancel."
-        }
-        speakShortFeedback(spokenPrompt, command.language)
     }
 
     private suspend fun applyDictatedBodyToPendingDraft(rawBody: String, startedMs: Long) {
         val pending = _pendingConfirmation.value ?: return
         val draft = pending.messageDraft ?: return
 
-        if (settings.value.autoSendMessagesEnabled &&
-            pending.candidates.size <= 1 &&
+        if (pending.candidates.size <= 1 &&
             draft.isPlatformInstalled &&
             (draft.phoneOrHandle != null || isExplicitRecipientHandleOrPhone(draft.recipientQuery, draft.platform))
         ) {
@@ -1734,10 +1602,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _lastPipelineLatencyMs.value = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-        speakShortFeedback(
-            "Prepared for ${draft.selectedContactName}. Say Send it, Make it English, or Cancel.",
-            pending.language
-        )
     }
 
     fun changeDraftStyle(newStyle: MessageOutputStyle) {
@@ -1748,7 +1612,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                 summary = "Switched style to ${newStyle.label}. Say your message for ${draft.selectedContactName}.",
                 messageDraft = draft.copy(style = newStyle)
             )
-            speakShortFeedback("Style set to ${newStyle.label}. Say your message.", pending.language)
             return
         }
         viewModelScope.launch {
@@ -1784,7 +1647,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     isConverting = false
                 )
             )
-            speakShortFeedback("Updated in ${newStyle.label}: \"$finalMessage\". Say Send it or Cancel.", latest.language)
         }
     }
 
@@ -1819,7 +1681,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             _pendingConfirmation.value = latest.copy(
                 messageDraft = latestDraft.copy(preparedMessage = finalMessage, isConverting = false)
             )
-            speakShortFeedback("Shortened: \"$finalMessage\". Say Send it or Cancel.", latest.language)
         }
     }
 
@@ -1836,7 +1697,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             )
         )
         speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
-        speakShortFeedback("Okay, say your new message.", pending.language)
     }
 
     fun confirmPendingAction() {
@@ -1845,17 +1705,10 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         val draft = pending.messageDraft
         if (draft != null) {
             if (draft.awaitingDictationForBody || draft.preparedMessage.isBlank()) {
-                speakShortFeedback(
-                    "Please say your message before opening ${draft.platform.displayName}.",
-                    pending.language
-                )
+                speakCommandUnsuccessful()
                 return
             }
             if (pending.candidates.size > 1) {
-                speakShortFeedback(
-                    "Choose the exact recipient first so Nexus never sends to the wrong contact.",
-                    pending.language
-                )
                 return
             }
         }
@@ -1955,12 +1808,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             )
             contextManager.updateContactFocus(name, draft.platform.displayName)
             refreshContextDashboard()
-            val prompt = if (draft.awaitingDictationForBody) {
-                "Selected $name. Now say your message."
-            } else {
-                "Selected $name. Say Send it or Cancel."
-            }
-            speakShortFeedback(prompt, pending.language)
             return
         }
 
@@ -2064,7 +1911,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         val pending = _pendingConfirmation.value
         _pendingConfirmation.value = null
         val lang = pending?.language ?: DetectedLanguage.ENGLISH
-        val msg = if (lang == DetectedLanguage.ENGLISH) "Cancelled." else "रद्द कर दिया।"
         speechEngine.updatePhase(VoicePipelinePhase.IDLE)
         _lastExecution.value = LastExecutionCard(
             commandText = pending?.command?.rawText ?: "Cancel",
@@ -2074,7 +1920,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             result = ExecutionResult(true, "Action cancelled", "No external call or message was sent."),
             sourceLabel = "Safety Guard"
         )
-        speakShortFeedback(msg, lang)
     }
 
     private fun finishExecution(
@@ -2131,7 +1976,9 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             voiceLockDecision = voiceLockDecision
         )
 
-        speakShortFeedback(spokenText, command.language)
+        if (!result.success) {
+            speakCommandUnsuccessful()
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
             repository.logEncryptedAudit(
@@ -2363,9 +2210,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun speakShortFeedback(text: String, language: DetectedLanguage) {
-        if (text.isBlank()) return
-        voiceOutput.speakConcise(text, language)
+    private fun speakCommandUnsuccessful() {
+        voiceOutput.speakConcise("Command unsuccessful.", DetectedLanguage.ENGLISH)
     }
 
     private fun mapAiInterpretationToCommand(
@@ -2554,12 +2400,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                     candidates = candidates.take(4)
                 )
                 speechEngine.updatePhase(VoicePipelinePhase.AWAITING_CONFIRMATION)
-                val prompt = if (command.language == DetectedLanguage.ENGLISH) {
-                    "Multiple contacts match $contactQuery. Select which contact."
-                } else {
-                    "$contactQuery नाम से एक से ज़्यादा कॉन्टैक्ट हैं। सही कॉन्टैक्ट चुनें।"
-                }
-                speakShortFeedback(prompt, command.language)
                 return
             }
             resolvedContact = candidates.first()
@@ -2958,7 +2798,6 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
             if (items.items.isNotEmpty()) {
                 loadThumbnailsForCandidatesAsync(items.items)
             }
-            speakShortFeedback("WhatsApp media folder linked.", DetectedLanguage.ENGLISH)
         }
     }
 
@@ -3013,7 +2852,9 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
                         result = res,
                         sourceLabel = "WhatsApp Share"
                     )
-                    speakShortFeedback(res.title, DetectedLanguage.ENGLISH)
+                    if (!res.success) {
+                        speakCommandUnsuccessful()
+                    }
                 }
                 else -> {}
             }
