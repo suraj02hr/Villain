@@ -12,6 +12,7 @@ import com.example.data.local.AuditLogEntity
 import com.example.data.local.ContactAliasEntity
 import com.example.data.local.NexusVaultDao
 import com.example.data.local.VoiceProfileEntity
+import com.example.routines.NexusRoutine
 import com.example.security.CryptoEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -32,7 +33,11 @@ data class NexusSettings(
     val speechLanguageCode: String = "AUTO",
     val ownerEditLockEnabled: Boolean = false,
     val autoSendMessagesEnabled: Boolean = true,
-    val whatsappMediaFolderUri: String = ""
+    val whatsappMediaFolderUri: String = "",
+    val strictOnDeviceOnly: Boolean = false,
+    val floatingMicSizeDp: Int = 48,
+    val floatingMicIdleOpacity: Float = 0.58f,
+    val floatingMicAutoEdgeSnap: Boolean = true
 )
 
 data class DecryptedContactAlias(
@@ -104,6 +109,16 @@ class NexusVaultRepository(
         val PERMITTED_APPS_ENC = stringPreferencesKey("permitted_apps_encrypted")
         val PERMITTED_APPS_INITIALIZED = booleanPreferencesKey("permitted_apps_initialized")
         val PINNED_FAVORITES = stringPreferencesKey("pinned_favorites_v1")
+        val STRICT_ON_DEVICE_ONLY = booleanPreferencesKey("strict_on_device_only")
+        val FLOATING_MIC_SIZE_DP = floatPreferencesKey("floating_mic_size_dp")
+        val FLOATING_MIC_IDLE_OPACITY = floatPreferencesKey("floating_mic_idle_opacity")
+        val FLOATING_MIC_AUTO_EDGE_SNAP = booleanPreferencesKey("floating_mic_auto_edge_snap")
+        val CUSTOM_ROUTINES_JSON = stringPreferencesKey("custom_routines_json_v1")
+    }
+
+    val customRoutinesFlow: Flow<List<NexusRoutine>> = context.nexusDataStore.data.map { prefs ->
+        val raw = prefs[Keys.CUSTOM_ROUTINES_JSON].orEmpty()
+        NexusRoutine.deserializeCustomList(raw)
     }
 
     val pinnedFavoritesFlow: Flow<List<String>> = context.nexusDataStore.data.map { prefs ->
@@ -142,7 +157,11 @@ class NexusVaultRepository(
             speechLanguageCode = prefs[Keys.SPEECH_LANGUAGE] ?: "AUTO",
             ownerEditLockEnabled = prefs[Keys.OWNER_EDIT_LOCK] ?: false,
             autoSendMessagesEnabled = prefs[Keys.AUTO_SEND_MESSAGES] ?: true,
-            whatsappMediaFolderUri = prefs[Keys.WHATSAPP_MEDIA_FOLDER_URI].orEmpty()
+            whatsappMediaFolderUri = prefs[Keys.WHATSAPP_MEDIA_FOLDER_URI].orEmpty(),
+            strictOnDeviceOnly = prefs[Keys.STRICT_ON_DEVICE_ONLY] ?: false,
+            floatingMicSizeDp = (prefs[Keys.FLOATING_MIC_SIZE_DP]?.toInt() ?: 48).coerceIn(44, 72),
+            floatingMicIdleOpacity = (prefs[Keys.FLOATING_MIC_IDLE_OPACITY] ?: 0.58f).coerceIn(0.25f, 1.0f),
+            floatingMicAutoEdgeSnap = prefs[Keys.FLOATING_MIC_AUTO_EDGE_SNAP] ?: true
         )
     }
 
@@ -321,6 +340,60 @@ class NexusVaultRepository(
 
     suspend fun updateWhatsappMediaFolderUri(uriString: String) {
         context.nexusDataStore.edit { it[Keys.WHATSAPP_MEDIA_FOLDER_URI] = uriString }
+    }
+
+    suspend fun updateStrictOnDeviceOnly(enabled: Boolean) {
+        context.nexusDataStore.edit { it[Keys.STRICT_ON_DEVICE_ONLY] = enabled }
+    }
+
+    suspend fun updateFloatingMicSizeDp(sizeDp: Int) {
+        context.nexusDataStore.edit { it[Keys.FLOATING_MIC_SIZE_DP] = sizeDp.coerceIn(44, 72).toFloat() }
+    }
+
+    suspend fun updateFloatingMicIdleOpacity(opacity: Float) {
+        context.nexusDataStore.edit { it[Keys.FLOATING_MIC_IDLE_OPACITY] = opacity.coerceIn(0.25f, 1.0f) }
+    }
+
+    suspend fun updateFloatingMicAutoEdgeSnap(enabled: Boolean) {
+        context.nexusDataStore.edit { it[Keys.FLOATING_MIC_AUTO_EDGE_SNAP] = enabled }
+    }
+
+    suspend fun saveCustomRoutine(routine: NexusRoutine) {
+        val cleanName = routine.name.trim().take(48)
+        val cleanSteps = routine.steps.map { it.trim().take(96) }.filter { it.isNotEmpty() }.take(8)
+        if (cleanName.isEmpty() || cleanSteps.isEmpty()) return
+        val cleanTriggers = routine.triggerPhrases
+            .map { it.trim().lowercase().take(48) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { listOf(cleanName.lowercase()) }
+        val normalized = routine.copy(
+            id = routine.id.ifBlank { "custom_${System.currentTimeMillis()}" },
+            name = cleanName,
+            triggerPhrases = cleanTriggers,
+            steps = cleanSteps,
+            isBuiltIn = false
+        )
+        context.nexusDataStore.edit { prefs ->
+            val current = NexusRoutine.deserializeCustomList(prefs[Keys.CUSTOM_ROUTINES_JSON].orEmpty())
+                .toMutableList()
+            val existingIdx = current.indexOfFirst { it.id == normalized.id }
+            if (existingIdx >= 0) {
+                current[existingIdx] = normalized
+            } else {
+                current.add(0, normalized)
+            }
+            prefs[Keys.CUSTOM_ROUTINES_JSON] = NexusRoutine.serializeCustomList(current.take(20))
+        }
+    }
+
+    suspend fun deleteCustomRoutine(routineId: String) {
+        if (routineId.isBlank()) return
+        context.nexusDataStore.edit { prefs ->
+            val updated = NexusRoutine.deserializeCustomList(prefs[Keys.CUSTOM_ROUTINES_JSON].orEmpty())
+                .filterNot { it.id == routineId }
+            prefs[Keys.CUSTOM_ROUTINES_JSON] = NexusRoutine.serializeCustomList(updated)
+        }
     }
 
     suspend fun togglePermittedApp(packageName: String) {

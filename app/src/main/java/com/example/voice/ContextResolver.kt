@@ -825,6 +825,97 @@ object ContextResolver {
             )
         }
 
+        // 11b. Screen-anchored "Read this" / "Summarize this" / "Ye padho" / "Is chat ka summary do"
+        val asksReadOrSummarize = clean in setOf(
+            "read this", "read screen", "summarize this", "summary", "whats on screen",
+            "what is on screen", "ye padho", "ise padho", "screen padho",
+            "is chat ka summary do", "summary batao", "screen summarize karo", "summarize karo"
+        )
+        if (asksReadOrSummarize) {
+            return IntentAnalysis(
+                command = NexusCommand.ContextualAction(
+                    rawText = raw,
+                    strippedText = stripped,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = ContextualActionType.READ_AND_SUMMARIZE_SCREEN,
+                    targetApp = context.lastAppName
+                ),
+                confidence = 0.92f * asrConfidence,
+                requiresConfirmation = false,
+                shouldConsultAi = false,
+                isContextDependent = true,
+                ambiguityStatus = AmbiguityStatus.CLEAR,
+                riskLevel = CommandRiskLevel.LOW
+            )
+        }
+
+        // 11c. Screen-anchored "Share this" / "Save this" / "Thoda aur neeche" / "Thoda upar"
+        val asksShareThis = clean in setOf("share this", "share it", "ise share karo", "isko share karo", "ye share karo")
+        if (asksShareThis && hasAnyContext && !context.lastAppName.isNullOrBlank()) {
+            return IntentAnalysis(
+                command = NexusCommand.ContextualAction(
+                    rawText = raw,
+                    strippedText = stripped,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = ContextualActionType.OPEN_SHARE,
+                    targetApp = context.lastAppName
+                ),
+                confidence = 0.90f * asrConfidence,
+                requiresConfirmation = false,
+                shouldConsultAi = false,
+                isContextDependent = true,
+                ambiguityStatus = AmbiguityStatus.CLEAR,
+                riskLevel = CommandRiskLevel.LOW
+            )
+        }
+
+        val asksSaveThis = clean in setOf("save this", "save it", "bookmark this", "isko save karo", "ise save karo", "ye save karo")
+        if (asksSaveThis && hasAnyContext && !context.lastAppName.isNullOrBlank()) {
+            return IntentAnalysis(
+                command = NexusCommand.ContextualAction(
+                    rawText = raw,
+                    strippedText = stripped,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = ContextualActionType.SAVE_CURRENT,
+                    targetApp = context.lastAppName
+                ),
+                confidence = 0.90f * asrConfidence,
+                requiresConfirmation = false,
+                shouldConsultAi = false,
+                isContextDependent = true,
+                ambiguityStatus = AmbiguityStatus.CLEAR,
+                riskLevel = CommandRiskLevel.LOW
+            )
+        }
+
+        val asksScrollMoreDown = clean in setOf(
+            "scroll down more", "scroll more", "thoda aur neeche", "aur neeche", "aur neeche jao", "neeche jao", "neeche karo"
+        )
+        val asksScrollMoreUp = clean in setOf(
+            "scroll up more", "thoda upar", "aur upar", "aur upar jao", "upar jao", "upar karo"
+        )
+        if ((asksScrollMoreDown || asksScrollMoreUp) && hasAnyContext && !context.lastAppName.isNullOrBlank()) {
+            return IntentAnalysis(
+                command = NexusCommand.ContextualAction(
+                    rawText = raw,
+                    strippedText = stripped,
+                    language = lang,
+                    wakeWordMatched = wakeMatched,
+                    action = if (asksScrollMoreDown) ContextualActionType.SCROLL_NEXT else ContextualActionType.SCROLL_PREVIOUS,
+                    targetApp = context.lastAppName
+                ),
+                confidence = 0.90f * asrConfidence,
+                requiresConfirmation = false,
+                shouldConsultAi = false,
+                isContextDependent = true,
+                ambiguityStatus = AmbiguityStatus.CLEAR,
+                riskLevel = CommandRiskLevel.LOW
+            )
+        }
+
         return null
     }
 

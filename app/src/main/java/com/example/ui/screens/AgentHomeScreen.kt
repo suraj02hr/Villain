@@ -105,6 +105,7 @@ import com.example.gesture.DetectedGesture
 import com.example.messaging.MessageOutputStyle
 import com.example.messaging.WhatsAppMediaCandidate
 import com.example.messaging.WhatsAppMediaType
+import com.example.routines.NexusRoutine
 import com.example.security.VoiceLockSecurityLayer
 import com.example.ui.ActiveWhatsAppMediaUi
 import com.example.ui.DiagnosticCheckState
@@ -116,6 +117,7 @@ import com.example.ui.SpeakerAuthStatus
 import com.example.ui.components.AgentRenameDialog
 import com.example.ui.components.CrashRecoveryBanner
 import com.example.ui.components.FavoritesAndRetryCard
+import com.example.ui.components.RoutinesCard
 import com.example.ui.components.SetupChecklistCard
 import com.example.ui.components.VoiceTriggerOrb
 import com.example.ui.theme.ChampagneGold
@@ -189,6 +191,12 @@ fun AgentHomeScreen(
     onDismissFailedCommand: (String) -> Unit = {},
     onClearAllFailedCommands: () -> Unit = {},
     onDismissCrashReport: () -> Unit = {},
+    routines: List<NexusRoutine> = emptyList(),
+    onRunRoutine: (NexusRoutine) -> Unit = {},
+    onSaveRoutine: (NexusRoutine) -> Unit = {},
+    onDeleteRoutine: (String) -> Unit = {},
+    notificationListenerGranted: Boolean = false,
+    onOpenNotificationListenerSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandDraft by remember { mutableStateOf("") }
@@ -655,7 +663,9 @@ fun AgentHomeScreen(
                 onRequestNotifications = onRequestNotificationPermission,
                 onOpenBatterySettings = onOpenBatterySettings,
                 onTestMic = onTestMic,
-                onTestAccessibility = onTestAccessibility
+                onTestAccessibility = onTestAccessibility,
+                notificationListenerGranted = notificationListenerGranted,
+                onOpenNotificationListenerSettings = onOpenNotificationListenerSettings
             )
 
             if (pinnedFavorites.isNotEmpty() || failedCommands.isNotEmpty()) {
@@ -667,6 +677,16 @@ fun AgentHomeScreen(
                     onRemoveFavorite = onRemoveFavorite,
                     onDismissFailed = onDismissFailedCommand,
                     onClearAllFailed = onClearAllFailedCommands
+                )
+            }
+
+            if (routines.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                RoutinesCard(
+                    routines = routines,
+                    onRunRoutine = onRunRoutine,
+                    onSaveRoutine = onSaveRoutine,
+                    onDeleteRoutine = onDeleteRoutine
                 )
             }
 

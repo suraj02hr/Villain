@@ -16,4 +16,7 @@
     <string name="voicelock_probabilistic_note">Voice biometrics are probabilistic and anti-spoofing reduces replay/synthetic risks without guaranteeing 100% immunity.</string>
     <string name="accessibility_service_label">Nexus Context &amp; Voice Control</string>
     <string name="accessibility_service_description">Allows Nexus (only after VoiceLock verification and your green-tick app approval) to inspect non-sensitive foreground screen sections and perform user-initiated voice actions such as scrolling, Back navigation, toggling visible settings, and opening search results across permitted apps. Never captures passwords or retains private messages.</string>
+    <string name="notification_listener_label">Nexus On-Demand Message Reader</string>
+    <string name="widget_nexus_label">Nexus Mic &amp; Routines</string>
+    <string name="widget_nexus_description">Instant background voice mic and one-tap access to your top 3 Nexus routines.</string>
 </resources>

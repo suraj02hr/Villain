@@ -121,14 +121,17 @@ class NexusSpeechEngine(
         ensureRecognizer()
     }
 
+    private var preferOfflineOnly: Boolean = false
+
     fun startListening(
         languagePref: String = "AUTO",
         enableParallelVoiceLockTap: Boolean = false,
-        fromBackgroundOverlay: Boolean = false
+        fromBackgroundOverlay: Boolean = false,
+        preferOffline: Boolean = false
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post {
-                startListening(languagePref, enableParallelVoiceLockTap, fromBackgroundOverlay)
+                startListening(languagePref, enableParallelVoiceLockTap, fromBackgroundOverlay, preferOffline)
             }
             return
         }
@@ -147,12 +150,13 @@ class NexusSpeechEngine(
         }
 
         val now = System.currentTimeMillis()
-        // Debounce rapid double-taps (< 320ms) and avoid overlapping mic sessions
-        if ((now - lastStartTriggerMs) < 320L && _state.value.isListening) return
+        // Debounce rapid double-taps (< 220ms) and avoid overlapping mic sessions
+        if ((now - lastStartTriggerMs) < 220L && _state.value.isListening) return
         lastStartTriggerMs = now
         currentLanguagePref = languagePref
         currentVoiceLockTapEnabled = enableParallelVoiceLockTap
         isBackgroundOverlaySession = fromBackgroundOverlay
+        preferOfflineOnly = preferOffline
 
         // Interrupt any active TTS and use gentle ducking so video playback isn't paused unnecessarily
         onBeforeStartListening()
@@ -214,7 +218,7 @@ class NexusSpeechEngine(
                 sr.cancel()
             }
             isRecognizerBusy = true
-            sr.startListening(buildRecognizerIntent(languagePref, preferOffline = false))
+            sr.startListening(buildRecognizerIntent(languagePref, preferOffline = preferOfflineOnly))
         }.onFailure { err ->
             isRecognizerBusy = false
             abandonVoiceFocus()
@@ -503,9 +507,9 @@ class NexusSpeechEngine(
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
             // Ultra-responsive endpointing: catches 1-word commands cleanly and cuts trailing lag
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 520L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 360L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 160L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 260L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 120L)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak naturally in Hindi, Hinglish, or English...")
         }

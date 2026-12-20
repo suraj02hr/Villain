@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -58,6 +59,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -96,6 +98,8 @@ import com.example.ui.SpeakerAuthStatus
 import com.example.ui.VoiceEnrollmentState
 import com.example.ui.components.AgentRenameDialog
 import com.example.ui.components.CyberHackerDeveloperPlaque
+import com.example.ui.components.EncryptedBackupCard
+import com.example.ui.components.PlayProtectExplainerCard
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CinzelFamily
 import com.example.ui.theme.GoldContainer
@@ -132,6 +136,12 @@ fun PrivacySecurityScreen(
     onSaveContactAlias: (alias: String, targetName: String, phoneOrHandle: String) -> Unit = { _, _, _ -> },
     onDeleteContactAlias: (Long) -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit = {},
+    onSetStrictOnDeviceOnly: (Boolean) -> Unit = {},
+    onSetFloatingMicSizeDp: (Int) -> Unit = {},
+    onSetFloatingMicIdleOpacity: (Float) -> Unit = {},
+    onSetFloatingMicAutoEdgeSnap: (Boolean) -> Unit = {},
+    onExportBackup: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("Backup unavailable")) },
+    onImportBackup: suspend (String, String) -> Result<String> = { _, _ -> Result.failure(IllegalStateException("Restore unavailable")) },
     modifier: Modifier = Modifier
 ) {
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -771,6 +781,156 @@ fun PrivacySecurityScreen(
                 }
             }
 
+            // Strict On-Device Mode (zero cloud AI calls)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.strictOnDeviceOnly) ChampagneGold.copy(alpha = 0.6f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("strict_on_device_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudOff,
+                            contentDescription = "Strict on-device mode",
+                            tint = if (settings.strictOnDeviceOnly) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Strict On-Device Mode",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Block all cloud AI calls. Commands, screen summaries, and message styles stay 100% local.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Switch(
+                        checked = settings.strictOnDeviceOnly,
+                        onCheckedChange = onSetStrictOnDeviceOnly,
+                        modifier = Modifier.testTag("strict_on_device_switch")
+                    )
+                }
+            }
+
+            // Floating Mic Appearance (size, opacity, edge snap)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("floating_mic_customization_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Floating mic appearance",
+                            tint = ChampagneGold,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Floating Mic Appearance",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Customize bubble size, idle opacity, and screen-edge snapping over other apps.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Bubble size", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "${settings.floatingMicSizeDp} dp",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ChampagneGold
+                            )
+                        }
+                        Slider(
+                            value = settings.floatingMicSizeDp.toFloat(),
+                            onValueChange = { onSetFloatingMicSizeDp(it.toInt().coerceIn(44, 72)) },
+                            valueRange = 44f..72f,
+                            steps = 6,
+                            modifier = Modifier.testTag("floating_mic_size_slider")
+                        )
+                    }
+
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Idle opacity", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "${(settings.floatingMicIdleOpacity * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ChampagneGold
+                            )
+                        }
+                        Slider(
+                            value = settings.floatingMicIdleOpacity,
+                            onValueChange = { onSetFloatingMicIdleOpacity(it.coerceIn(0.25f, 1.0f)) },
+                            valueRange = 0.25f..1.0f,
+                            modifier = Modifier.testTag("floating_mic_opacity_slider")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Snap to screen edge", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "Automatically glide to the nearest left or right edge after dragging.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.floatingMicAutoEdgeSnap,
+                            onCheckedChange = onSetFloatingMicAutoEdgeSnap,
+                            modifier = Modifier.testTag("floating_mic_edge_snap_switch")
+                        )
+                    }
+                }
+            }
+
             // Encrypted Saved Nicknames & Instagram @Handles
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -885,6 +1045,13 @@ fun PrivacySecurityScreen(
                     }
                 }
             }
+
+            EncryptedBackupCard(
+                onExportBackup = onExportBackup,
+                onImportBackup = onImportBackup
+            )
+
+            PlayProtectExplainerCard()
 
             // Clear Privacy & Security Guarantees
             Text("How Nexus Protects You", style = MaterialTheme.typography.titleLarge)

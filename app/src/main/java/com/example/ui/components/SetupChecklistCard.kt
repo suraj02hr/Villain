@@ -71,6 +71,8 @@ fun SetupChecklistCard(
     onOpenBatterySettings: () -> Unit,
     onTestMic: () -> Unit,
     onTestAccessibility: () -> Unit,
+    notificationListenerGranted: Boolean = false,
+    onOpenNotificationListenerSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val allCriticalReady = permissions.micGranted &&
@@ -241,6 +243,20 @@ fun SetupChecklistCard(
                         actionLabel = "Fix",
                         testTag = "checklist_battery_action",
                         onAction = onOpenBatterySettings
+                    )
+
+                    ChecklistItemRow(
+                        icon = Icons.Rounded.NotificationsActive,
+                        title = "Message Reader (Optional)",
+                        subtitle = if (notificationListenerGranted) {
+                            "On-demand reading & quick voice replies ready"
+                        } else {
+                            "Read WhatsApp/SMS aloud only when you ask"
+                        },
+                        granted = notificationListenerGranted,
+                        actionLabel = "Enable",
+                        testTag = "checklist_notification_listener_action",
+                        onAction = onOpenNotificationListenerSettings
                     )
 
                     Spacer(Modifier.height(2.dp))

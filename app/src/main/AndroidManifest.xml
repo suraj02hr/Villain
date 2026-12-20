@@ -129,6 +129,30 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/nexus_accessibility_service" />
         </service>
+
+        <!-- Opt-in privacy-first Notification Listener for on-demand reading & quick voice replies -->
+        <service
+            android:name=".service.NexusNotificationListenerService"
+            android:exported="false"
+            android:label="@string/notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Compact Home Screen Widget for instant background mic & top 3 routines -->
+        <receiver
+            android:name=".service.NexusAppWidgetProvider"
+            android:exported="false"
+            android:label="@string/widget_nexus_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nexus_widget_info" />
+        </receiver>
     </application>
 
 </manifest>

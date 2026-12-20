@@ -66,9 +66,18 @@ class NexusAssistantService : Service() {
         gestureController = HandGestureController(this)
         gestureController.updateRegistration(enableProximity = true, enableWristFlick = false)
 
-        floatingMicOverlay = FloatingMicOverlay(this) {
-            agentRuntime.onFloatingMicTapped(fromOverlay = true)
-        }
+        floatingMicOverlay = FloatingMicOverlay(
+            context = this,
+            onMicTap = { agentRuntime.onFloatingMicTapped(fromOverlay = true) },
+            onSummarizeScreen = { agentRuntime.processTextCommand("summarize this") },
+            onReadNotifications = { agentRuntime.processTextCommand("read my notifications") },
+            onRunRoutineById = { id ->
+                agentRuntime.routines.value.firstOrNull { it.id == id }?.let { routine ->
+                    agentRuntime.runRoutine(routine)
+                }
+            },
+            onSleepSession = { agentRuntime.deactivateAgentSession() }
+        )
 
         serviceScope.launch {
             agentRuntime.floatingMicVisualState.collect { visualState ->
@@ -79,6 +88,24 @@ class NexusAssistantService : Service() {
         serviceScope.launch {
             agentRuntime.overlayCaption.collect { caption ->
                 floatingMicOverlay?.setCaption(caption)
+            }
+        }
+
+        serviceScope.launch {
+            agentRuntime.settings.collect { cfg ->
+                floatingMicOverlay?.updateAppearance(
+                    sizeDp = cfg.floatingMicSizeDp,
+                    idleOpacity = cfg.floatingMicIdleOpacity,
+                    autoEdgeSnap = cfg.floatingMicAutoEdgeSnap
+                )
+            }
+        }
+
+        serviceScope.launch {
+            agentRuntime.routines.collect { allRoutines ->
+                val prioritized = NexusAppWidgetProvider.prioritizeRoutines(allRoutines, limit = 3)
+                floatingMicOverlay?.updateTopRoutines(prioritized.map { it.name to it.id })
+                NexusAppWidgetProvider.refreshAllWidgets(this@NexusAssistantService)
             }
         }
 

@@ -48,14 +48,20 @@ import com.example.messaging.WhatsAppMediaAction
 import com.example.messaging.WhatsAppMediaCandidate
 import com.example.messaging.WhatsAppMediaType
 import com.example.messaging.WhatsAppStatusAction
+import com.example.routines.NexusRoutine
 import com.example.security.AndroidKeystoreCryptoEngine
+import com.example.security.NexusBackupCrypto
+import com.example.security.NexusBackupPayload
 import com.example.security.SecuritySelfTestResult
 import com.example.security.VoiceLockGateDecision
 import com.example.security.VoiceLockPreset
 import com.example.security.VoiceLockSecurityEngine
 import com.example.security.VoiceLockSecurityLayer
 import com.example.service.FloatingMicVisualState
+import com.example.service.NexusAppWidgetProvider
 import com.example.service.NexusAssistantService
+import com.example.service.NexusNotificationListenerService
+import com.example.service.NotificationVoiceHelper
 import com.example.LocalCrashSnapshot
 import com.example.NexusApplication
 import com.example.ui.ActiveWhatsAppMediaUi
@@ -99,6 +105,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -253,6 +260,14 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
+
+    val routines: StateFlow<List<NexusRoutine>> = repository.customRoutinesFlow
+        .map { custom -> NexusRoutine.mergeWithBuiltIns(custom) }
+        .stateIn(
+            scope = runtimeScope,
+            started = SharingStarted.Eagerly,
+            initialValue = NexusRoutine.builtInPresets()
+        )
 
     private val _failedCommands = MutableStateFlow<List<FailedCommandEntry>>(emptyList())
     val failedCommands: StateFlow<List<FailedCommandEntry>> = _failedCommands.asStateFlow()
@@ -490,7 +505,8 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         speechEngine.startListening(
             languagePref = settings.value.speechLanguageCode,
             enableParallelVoiceLockTap = armParallelTap,
-            fromBackgroundOverlay = fromOverlay
+            fromBackgroundOverlay = fromOverlay,
+            preferOffline = settings.value.strictOnDeviceOnly
         )
     }
 
@@ -569,13 +585,13 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         rearmListenJob = runtimeScope.launch {
             if (waitForTts) {
                 // Allow TTS to start speaking `"Command unsuccessful."` briefly, then await completion.
-                delay(180L)
-                withTimeoutOrNull(2_800L) {
+                delay(120L)
+                withTimeoutOrNull(2_400L) {
                     voiceOutput.isSpeaking.first { !it }
                 }
-                delay(200L)
+                delay(110L)
             } else {
-                delay(320L)
+                delay(120L)
             }
             if (!_isAgentSessionActive.value) return@launch
             if (System.currentTimeMillis() >= inactivityDeadlineMs) {
@@ -594,7 +610,8 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                 speechEngine.startListening(
                     languagePref = settings.value.speechLanguageCode,
                     enableParallelVoiceLockTap = armParallelTap,
-                    fromBackgroundOverlay = activeFromOverlay
+                    fromBackgroundOverlay = activeFromOverlay,
+                    preferOffline = settings.value.strictOnDeviceOnly
                 )
             }
         }
@@ -998,6 +1015,27 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                 // Refresh permitted foreground screen context (including manually opened apps)
                 refreshForegroundContextNow()
 
+                val matchedRoutine = NexusRoutine.findMatchingRoutine(
+                    routines = routines.value,
+                    rawInput = trimmed,
+                    wakeWord = cfg.wakeWord
+                )
+                if (matchedRoutine != null && _pendingConfirmation.value == null) {
+                    runtimeScope.launch {
+                        runRoutine(matchedRoutine)
+                    }
+                    return@withLock
+                }
+
+                if (_pendingConfirmation.value == null) {
+                    val handledNotification = handleNotificationVoiceCommandIfMatched(
+                        rawText = trimmed,
+                        wakeWord = cfg.wakeWord,
+                        startedMs = startedMs
+                    )
+                    if (handledNotification) return@withLock
+                }
+
                 speechEngine.updatePhase(VoicePipelinePhase.UNDERSTANDING)
                 processingStatusLabel = "Resolving Context & Intent"
                 refreshContextDashboard()
@@ -1168,16 +1206,22 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                     }
                 }
 
-                // Step 3: Consult Gemini via Firebase AI Logic ONLY AFTER VoiceLock pre-parse passed AND online
+                // Step 3: Consult Gemini via Firebase AI Logic ONLY AFTER VoiceLock pre-parse passed, online, and not in strict on-device mode
                 if (analysis.shouldConsultAi) {
-                    if (!_isInternetAvailable.value) {
+                    if (cfg.strictOnDeviceOnly || !_isInternetAvailable.value) {
                         val offlineCmd = if (analysis.confidence < 0.60f || analysis.ambiguityStatus != AmbiguityStatus.CLEAR) {
                             NexusCommand.ClarificationNeeded(
                                 rawText = trimmed,
                                 strippedText = analysis.command.strippedText,
                                 language = analysis.command.language,
                                 wakeWordMatched = analysis.command.wakeWordMatched,
-                                prompt = if (analysis.command.language == DetectedLanguage.ENGLISH) {
+                                prompt = if (cfg.strictOnDeviceOnly) {
+                                    if (analysis.command.language == DetectedLanguage.ENGLISH) {
+                                        "On-device mode is active. Please speak a supported local command."
+                                    } else {
+                                        "On-device mode chalu hai. Kripya local command bolen."
+                                    }
+                                } else if (analysis.command.language == DetectedLanguage.ENGLISH) {
                                     "You're offline. Please speak a clear local command."
                                 } else {
                                     "Abhi internet nahi hai. Kripya saaf local command bolen."
@@ -1192,7 +1236,7 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                             confidence = analysis.confidence,
                             requiresConfirmation = false,
                             spokenOverride = null,
-                            sourceLabel = "Offline Mode",
+                            sourceLabel = if (cfg.strictOnDeviceOnly) "On-Device Only" else "Offline Mode",
                             startedMs = startedMs,
                             fromVoice = fromVoice,
                             asrConfidence = asrConfidence,
@@ -1521,7 +1565,7 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                 else -> {
                     val (appName, lines) = captured
                     val offlineSummary = lines.take(4).joinToString(". ").take(240)
-                    val finalSummary = if (_isInternetAvailable.value) {
+                    val finalSummary = if (!settings.value.strictOnDeviceOnly && _isInternetAvailable.value) {
                         val aiSum = withContext(Dispatchers.IO) {
                             aiRepository.summarizeScreenContent(
                                 appName = appName,
@@ -1585,8 +1629,9 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         if (!explicitStyleRequested) return trimmed
 
         val localConverted = LocalMessageStyleConverter.convertOffline(trimmed, targetStyle)
-        val shouldUseAi = LocalMessageStyleConverter.needsConversion(trimmed, targetStyle) ||
-            targetStyle != MessageOutputStyle.HINGLISH
+        val shouldUseAi = !settings.value.strictOnDeviceOnly &&
+            (LocalMessageStyleConverter.needsConversion(trimmed, targetStyle) ||
+                targetStyle != MessageOutputStyle.HINGLISH)
         if (!shouldUseAi) return localConverted
 
         val aiOutcome = withContext(Dispatchers.IO) {
@@ -1912,7 +1957,7 @@ class NexusAgentRuntime private constructor(private val app: Application) {
             )
         )
 
-        val finalBody = if (shouldUseAi) {
+        val finalBody = if (shouldUseAi && !settings.value.strictOnDeviceOnly) {
             val aiOutcome = withContext(Dispatchers.IO) {
                 aiRepository.convertSocialMessage(
                     rawMessage = rawBody,
@@ -1963,18 +2008,22 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                     isConverting = true
                 )
             )
-            val aiOutcome = withContext(Dispatchers.IO) {
-                aiRepository.convertSocialMessage(
-                    rawMessage = draft.rawMessage,
-                    targetStyle = newStyle,
-                    platformName = draft.platform.displayName,
-                    recipientName = draft.selectedContactName,
-                    makeShorter = false
-                )
-            }
-            val finalMessage = when (aiOutcome) {
-                is AiMessageConversionOutcome.Success -> aiOutcome.convertedMessage
-                is AiMessageConversionOutcome.Error -> localFallback
+            val finalMessage = if (settings.value.strictOnDeviceOnly) {
+                localFallback
+            } else {
+                val aiOutcome = withContext(Dispatchers.IO) {
+                    aiRepository.convertSocialMessage(
+                        rawMessage = draft.rawMessage,
+                        targetStyle = newStyle,
+                        platformName = draft.platform.displayName,
+                        recipientName = draft.selectedContactName,
+                        makeShorter = false
+                    )
+                }
+                when (aiOutcome) {
+                    is AiMessageConversionOutcome.Success -> aiOutcome.convertedMessage
+                    is AiMessageConversionOutcome.Error -> localFallback
+                }
             }
             val latest = _pendingConfirmation.value ?: return@launch
             val latestDraft = latest.messageDraft ?: return@launch
@@ -2002,18 +2051,22 @@ class NexusAgentRuntime private constructor(private val app: Application) {
             _pendingConfirmation.value = pending.copy(
                 messageDraft = draft.copy(preparedMessage = localShorter, isConverting = true)
             )
-            val aiOutcome = withContext(Dispatchers.IO) {
-                aiRepository.convertSocialMessage(
-                    rawMessage = draft.preparedMessage,
-                    targetStyle = draft.style,
-                    platformName = draft.platform.displayName,
-                    recipientName = draft.selectedContactName,
-                    makeShorter = true
-                )
-            }
-            val finalMessage = when (aiOutcome) {
-                is AiMessageConversionOutcome.Success -> aiOutcome.convertedMessage
-                is AiMessageConversionOutcome.Error -> localShorter
+            val finalMessage = if (settings.value.strictOnDeviceOnly) {
+                localShorter
+            } else {
+                val aiOutcome = withContext(Dispatchers.IO) {
+                    aiRepository.convertSocialMessage(
+                        rawMessage = draft.preparedMessage,
+                        targetStyle = draft.style,
+                        platformName = draft.platform.displayName,
+                        recipientName = draft.selectedContactName,
+                        makeShorter = true
+                    )
+                }
+                when (aiOutcome) {
+                    is AiMessageConversionOutcome.Success -> aiOutcome.convertedMessage
+                    is AiMessageConversionOutcome.Error -> localShorter
+                }
             }
             val latest = _pendingConfirmation.value ?: return@launch
             val latestDraft = latest.messageDraft ?: return@launch
@@ -2323,9 +2376,12 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                 command !is NexusCommand.WhatsAppMessage &&
                 command !is NexusCommand.MessageDraftNeeded
             ) {
+                val retryKey = NotificationVoiceHelper.normalizeCommandKey(retryText, settings.value.wakeWord)
                 val updated = listOf(
                     FailedCommandEntry(commandText = retryText, reason = result.title)
-                ) + _failedCommands.value.filterNot { it.commandText.equals(retryText, ignoreCase = true) }
+                ) + _failedCommands.value.filterNot {
+                    NotificationVoiceHelper.normalizeCommandKey(it.commandText, settings.value.wakeWord) == retryKey
+                }
                 _failedCommands.value = updated.take(6)
             }
             speakCommandUnsuccessful()
@@ -2333,8 +2389,9 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         } else {
             val succeededText = redactedAuditCommand.trim()
             if (succeededText.isNotEmpty()) {
+                val successKey = NotificationVoiceHelper.normalizeCommandKey(succeededText, settings.value.wakeWord)
                 _failedCommands.value = _failedCommands.value.filterNot {
-                    it.commandText.equals(succeededText, ignoreCase = true)
+                    NotificationVoiceHelper.normalizeCommandKey(it.commandText, settings.value.wakeWord) == successKey
                 }
             }
             if (isExplicitScreenSummary) {
@@ -3678,6 +3735,230 @@ class NexusAgentRuntime private constructor(private val app: Application) {
     fun dismissCrashReport() {
         runCatching { NexusApplication.clearLastCrash(app) }
         _lastCrashSnapshot.value = null
+    }
+
+    fun setStrictOnDeviceOnly(enabled: Boolean) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.updateStrictOnDeviceOnly(enabled) }
+        }
+    }
+
+    fun setFloatingMicSizeDp(sizeDp: Int) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.updateFloatingMicSizeDp(sizeDp) }
+        }
+    }
+
+    fun setFloatingMicIdleOpacity(opacity: Float) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.updateFloatingMicIdleOpacity(opacity) }
+        }
+    }
+
+    fun setFloatingMicAutoEdgeSnap(enabled: Boolean) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.updateFloatingMicAutoEdgeSnap(enabled) }
+        }
+    }
+
+    fun saveCustomRoutine(routine: NexusRoutine) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.saveCustomRoutine(routine) }
+            NexusAppWidgetProvider.refreshAllWidgets(app)
+        }
+    }
+
+    fun deleteCustomRoutine(routineId: String) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.deleteCustomRoutine(routineId) }
+            NexusAppWidgetProvider.refreshAllWidgets(app)
+        }
+    }
+
+    suspend fun exportEncryptedBackup(password: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = settings.value
+            val customOnly = routines.value.filterNot { it.isBuiltIn }
+            val payload = NexusBackupPayload(
+                wakeWord = cfg.wakeWord,
+                speechLanguageCode = cfg.speechLanguageCode,
+                strictOnDeviceOnly = cfg.strictOnDeviceOnly,
+                autoSendMessagesEnabled = cfg.autoSendMessagesEnabled,
+                floatingMicSizeDp = cfg.floatingMicSizeDp,
+                floatingMicIdleOpacity = cfg.floatingMicIdleOpacity,
+                floatingMicAutoEdgeSnap = cfg.floatingMicAutoEdgeSnap,
+                pinnedFavorites = pinnedFavorites.value,
+                customRoutinesRaw = NexusRoutine.serializeCustomList(customOnly),
+                aliases = contactAliases.value.map { Triple(it.alias, it.targetName, it.phoneNumber) }
+            )
+            NexusBackupCrypto.encrypt(payload.encode(), password).getOrThrow()
+        }
+    }
+
+    suspend fun importEncryptedBackup(blob: String, password: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val plain = NexusBackupCrypto.decrypt(blob, password).getOrThrow()
+            val payload = NexusBackupPayload.decode(plain).getOrThrow()
+
+            repository.updateWakeWord(payload.wakeWord)
+            repository.updateSpeechLanguage(payload.speechLanguageCode)
+            repository.updateStrictOnDeviceOnly(payload.strictOnDeviceOnly)
+            repository.updateAutoSendMessages(payload.autoSendMessagesEnabled)
+            repository.updateFloatingMicSizeDp(payload.floatingMicSizeDp)
+            repository.updateFloatingMicIdleOpacity(payload.floatingMicIdleOpacity)
+            repository.updateFloatingMicAutoEdgeSnap(payload.floatingMicAutoEdgeSnap)
+
+            val restoredRoutines = NexusRoutine.deserializeCustomList(payload.customRoutinesRaw)
+            restoredRoutines.forEach { repository.saveCustomRoutine(it) }
+
+            val existingFavs = pinnedFavorites.value.map { it.lowercase() }.toSet()
+            payload.pinnedFavorites.asReversed().forEach { fav ->
+                if (fav.lowercase() !in existingFavs) {
+                    repository.togglePinnedFavorite(fav)
+                }
+            }
+
+            val existingAliases = contactAliases.value.map { it.alias.lowercase() }.toSet()
+            var addedAliases = 0
+            payload.aliases.forEach { (alias, target, phone) ->
+                if (alias.lowercase() !in existingAliases) {
+                    repository.saveContactAlias(alias, target, phone)
+                    addedAliases++
+                }
+            }
+
+            NexusAppWidgetProvider.refreshAllWidgets(app)
+            "Restored ${restoredRoutines.size} routines, ${payload.pinnedFavorites.size} favorites, and $addedAliases new aliases."
+        }
+    }
+
+    fun runRoutine(routine: NexusRoutine) {
+        if (routine.steps.isEmpty()) return
+        runtimeScope.launch {
+            _transientOverlayCaption.value = routine.name
+            for ((index, step) in routine.steps.withIndex()) {
+                val cleanStep = step.trim()
+                if (cleanStep.isEmpty()) continue
+                _transientOverlayCaption.value = "${routine.name} (${index + 1}/${routine.steps.size}): $cleanStep"
+                processTextCommand(cleanStep)
+                if (index < routine.steps.lastIndex) {
+                    delay(320L)
+                }
+            }
+            if (!_isAgentSessionActive.value) {
+                delay(900L)
+                if (!_isAgentSessionActive.value) _transientOverlayCaption.value = null
+            } else {
+                _transientOverlayCaption.value = null
+            }
+        }
+    }
+
+    private fun handleNotificationVoiceCommandIfMatched(
+        rawText: String,
+        wakeWord: String,
+        startedMs: Long
+    ): Boolean {
+        val isRead = NotificationVoiceHelper.isReadNotificationsCommand(rawText, wakeWord)
+        val isClear = !isRead && NotificationVoiceHelper.isClearNotificationsCommand(rawText, wakeWord)
+        val replyPair = if (!isRead && !isClear) {
+            NotificationVoiceHelper.parseQuickReplyCommand(rawText, wakeWord)
+        } else {
+            null
+        }
+        if (!isRead && !isClear && replyPair == null) return false
+
+        val latency = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        val listenerEnabled = NexusNotificationListenerService.isPermissionGranted(app)
+
+        if (isClear) {
+            NexusNotificationListenerService.clearBuffer()
+            _lastExecution.value = LastExecutionCard(
+                commandText = rawText,
+                intentLabel = "Notifications",
+                language = DetectedLanguage.ENGLISH,
+                wakeWordMatched = true,
+                result = ExecutionResult(true, "Notifications cleared", "Unread message buffer cleared."),
+                confidencePercent = 100,
+                latencyMs = latency,
+                sourceLabel = "On-Device Reader"
+            )
+            showOverlayCaptionBriefly("Notifications cleared", durationMs = 2_400L)
+            return true
+        }
+
+        if (!listenerEnabled) {
+            val failResult = ExecutionResult(
+                success = false,
+                title = "Notification access needed",
+                detail = "Enable Nexus On-Demand Message Reader in Setup & Diagnostics to read or reply to messages."
+            )
+            _lastExecution.value = LastExecutionCard(
+                commandText = rawText,
+                intentLabel = "Notifications",
+                language = DetectedLanguage.ENGLISH,
+                wakeWordMatched = true,
+                result = failResult,
+                confidencePercent = 100,
+                latencyMs = latency,
+                sourceLabel = "On-Device Reader"
+            )
+            speakCommandUnsuccessful()
+            showOverlayCaptionBriefly("Command unsuccessful.", durationMs = 3_000L)
+            return true
+        }
+
+        if (isRead) {
+            val items = NexusNotificationListenerService.recentMessages.value
+            val summary = NotificationVoiceHelper.formatForSpeech(items)
+            _lastExecution.value = LastExecutionCard(
+                commandText = rawText,
+                intentLabel = "Read Notifications",
+                language = DetectedLanguage.ENGLISH,
+                wakeWordMatched = true,
+                result = ExecutionResult(true, "Messages (${items.size})", summary),
+                confidencePercent = 100,
+                latencyMs = latency,
+                sourceLabel = "On-Device Reader"
+            )
+            voiceOutput.speakConcise(summary, DetectedLanguage.ENGLISH)
+            showOverlayCaptionBriefly(summary, durationMs = 5_500L)
+            return true
+        }
+
+        val (senderQuery, replyBody) = replyPair!!
+        val outcome = NexusNotificationListenerService.sendQuickReply(app, senderQuery, replyBody)
+        outcome.onSuccess { target ->
+            val cleanKey = NotificationVoiceHelper.normalizeCommandKey(rawText, wakeWord)
+            _failedCommands.value = _failedCommands.value.filterNot {
+                NotificationVoiceHelper.normalizeCommandKey(it.commandText, wakeWord) == cleanKey
+            }
+            _lastExecution.value = LastExecutionCard(
+                commandText = rawText,
+                intentLabel = "Quick Voice Reply",
+                language = DetectedLanguage.ENGLISH,
+                wakeWordMatched = true,
+                result = ExecutionResult(true, "Replied to ${target.sender}", "Sent via ${target.appLabel}."),
+                confidencePercent = 100,
+                latencyMs = latency,
+                sourceLabel = "On-Device Reply"
+            )
+            showOverlayCaptionBriefly("Replied to ${target.sender}", durationMs = 2_800L)
+        }.onFailure {
+            _lastExecution.value = LastExecutionCard(
+                commandText = rawText,
+                intentLabel = "Quick Voice Reply",
+                language = DetectedLanguage.ENGLISH,
+                wakeWordMatched = true,
+                result = ExecutionResult(false, "Reply unavailable", "No matching replyable message found."),
+                confidencePercent = 100,
+                latencyMs = latency,
+                sourceLabel = "On-Device Reply"
+            )
+            speakCommandUnsuccessful()
+            showOverlayCaptionBriefly("Command unsuccessful.", durationMs = 3_000L)
+        }
+        return true
     }
 
     private fun refreshContextDashboard() {

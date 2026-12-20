@@ -21,6 +21,7 @@ import com.example.messaging.MessageOutputStyle
 import com.example.messaging.SocialPlatform
 import com.example.messaging.WhatsAppMediaCandidate
 import com.example.messaging.WhatsAppMediaType
+import com.example.routines.NexusRoutine
 import com.example.security.SecuritySelfTestResult
 import com.example.security.VoiceLockGateDecision
 import com.example.voice.DetectedLanguage
@@ -198,6 +199,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     val pinnedFavorites: StateFlow<List<String>> = runtime.pinnedFavorites
     val failedCommands: StateFlow<List<FailedCommandEntry>> = runtime.failedCommands
     val lastCrashSnapshot: StateFlow<com.example.LocalCrashSnapshot?> = runtime.lastCrashSnapshot
+    val routines: StateFlow<List<NexusRoutine>> = runtime.routines
 
     fun refreshSystemSnapshot() = runtime.refreshSystemSnapshot()
     fun runMicDiagnosticTest() = runtime.runMicDiagnosticTest()
@@ -207,6 +209,15 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissFailedCommand(commandText: String) = runtime.dismissFailedCommand(commandText)
     fun clearAllFailedCommands() = runtime.clearAllFailedCommands()
     fun dismissCrashReport() = runtime.dismissCrashReport()
+    fun setStrictOnDeviceOnly(enabled: Boolean) = runtime.setStrictOnDeviceOnly(enabled)
+    fun setFloatingMicSizeDp(sizeDp: Int) = runtime.setFloatingMicSizeDp(sizeDp)
+    fun setFloatingMicIdleOpacity(opacity: Float) = runtime.setFloatingMicIdleOpacity(opacity)
+    fun setFloatingMicAutoEdgeSnap(enabled: Boolean) = runtime.setFloatingMicAutoEdgeSnap(enabled)
+    fun saveCustomRoutine(routine: NexusRoutine) = runtime.saveCustomRoutine(routine)
+    fun deleteCustomRoutine(routineId: String) = runtime.deleteCustomRoutine(routineId)
+    fun runRoutine(routine: NexusRoutine) = runtime.runRoutine(routine)
+    suspend fun exportEncryptedBackup(password: String): Result<String> = runtime.exportEncryptedBackup(password)
+    suspend fun importEncryptedBackup(blob: String, password: String): Result<String> = runtime.importEncryptedBackup(blob, password)
     fun loadInstalledApps() = runtime.loadInstalledApps()
     fun toggleAppPermission(packageName: String) = runtime.toggleAppPermission(packageName)
     fun grantAllInstalledApps() = runtime.grantAllInstalledApps()

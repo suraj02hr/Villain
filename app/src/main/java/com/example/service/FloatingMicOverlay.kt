@@ -23,6 +23,7 @@ import android.view.animation.DecelerateInterpolator
 import android.text.TextUtils
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.R
 import kotlin.math.abs
@@ -46,7 +47,11 @@ enum class FloatingMicVisualState {
  */
 class FloatingMicOverlay(
     private val context: Context,
-    private val onMicTap: () -> Unit
+    private val onMicTap: () -> Unit,
+    private val onSummarizeScreen: () -> Unit = {},
+    private val onReadNotifications: () -> Unit = {},
+    private val onRunRoutineById: (String) -> Unit = {},
+    private val onSleepSession: () -> Unit = {}
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val prefs = context.getSharedPreferences("nexus_overlay_prefs", Context.MODE_PRIVATE)
@@ -59,12 +64,24 @@ class FloatingMicOverlay(
     private var captionView: TextView? = null
     private var captionParams: WindowManager.LayoutParams? = null
     private var captionText: String? = null
+    private var quickMenuView: LinearLayout? = null
+    private var quickMenuParams: WindowManager.LayoutParams? = null
+    private var longPressRunnable: Runnable? = null
+    private var longPressTriggered = false
     private var snapAnimator: ValueAnimator? = null
     private var pulseAnimator: ValueAnimator? = null
 
     private var isHiddenDocked = false
     private var dockedOnLeft = false
     private var visualState: FloatingMicVisualState = FloatingMicVisualState.INACTIVE_GRAYSCALE
+    private var micSizeDp: Int = 48
+    private var idleOpacity: Float = 0.58f
+    private var autoEdgeSnap: Boolean = true
+    private var topRoutineItems: List<Pair<String, String>> = listOf(
+        "Morning" to "builtin_morning",
+        "Drive" to "builtin_driving",
+        "Sleep" to "builtin_sleep"
+    )
 
     private val grayscaleFilter by lazy {
         ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
@@ -118,6 +135,56 @@ class FloatingMicOverlay(
         syncCaptionView()
     }
 
+    fun updateTopRoutines(items: List<Pair<String, String>>) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { updateTopRoutines(items) }
+            return
+        }
+        if (items.isNotEmpty()) {
+            topRoutineItems = items.take(3)
+        }
+    }
+
+    fun updateAppearance(sizeDp: Int, idleOpacity: Float, autoEdgeSnap: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { updateAppearance(sizeDp, idleOpacity, autoEdgeSnap) }
+            return
+        }
+        val clampedSize = sizeDp.coerceIn(44, 72)
+        val clampedOpacity = idleOpacity.coerceIn(0.25f, 1.0f)
+        val changedSize = this.micSizeDp != clampedSize
+        this.micSizeDp = clampedSize
+        this.idleOpacity = clampedOpacity
+        this.autoEdgeSnap = autoEdgeSnap
+
+        val container = containerView ?: return
+        val params = layoutParams ?: return
+        val (liveW, liveH) = getScreenBounds()
+        if (!isHiddenDocked) {
+            if (changedSize) {
+                val touchSize = dp(clampedSize.coerceAtLeast(48))
+                val pad = dp((clampedSize * 0.23f).toInt().coerceIn(8, 16))
+                micIconView?.setPadding(pad, pad, pad, pad)
+                params.width = touchSize
+                params.height = touchSize
+                params.x = if (autoEdgeSnap) {
+                    val edgeMargin = dp(8)
+                    if (dockedOnLeft) edgeMargin else (liveW - touchSize - edgeMargin).coerceAtLeast(0)
+                } else {
+                    params.x.coerceIn(0, (liveW - touchSize).coerceAtLeast(0))
+                }
+                params.y = params.y.coerceIn(dp(36), (liveH - touchSize - dp(36)).coerceAtLeast(dp(36)))
+                runCatching { windowManager.updateViewLayout(container, params) }
+                if (captionView != null) {
+                    positionCaptionView(updateWindow = true)
+                }
+            }
+            applyVisualStateToExpanded()
+        } else {
+            updateDockedEdgeTint()
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     fun show() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -131,7 +198,7 @@ class FloatingMicOverlay(
         }
 
         val (screenW, screenH) = getScreenBounds()
-        val expandedSize = dp(48)
+        val expandedSize = dp(micSizeDp.coerceAtLeast(48))
         val edgeMargin = dp(8)
 
         isHiddenDocked = prefs.getBoolean(KEY_DOCKED_HIDDEN, false)
@@ -162,7 +229,7 @@ class FloatingMicOverlay(
             y = startY
         }
 
-        val iconPad = dp(11)
+        val iconPad = dp((micSizeDp * 0.23f).toInt().coerceIn(8, 16))
         val micIcon = ImageView(context).apply {
             setImageResource(R.drawable.ic_floating_mic)
             contentDescription = "Tap Nexus floating mic to activate background voice agent"
@@ -228,7 +295,20 @@ class FloatingMicOverlay(
                     downTime = now
                     isDragging = false
                     wasPreviewingHide = false
+                    longPressTriggered = false
                     lastUpdateMs = 0L
+                    cancelPendingLongPress()
+                    if (!isHiddenDocked) {
+                        val lpRunnable = Runnable {
+                            if (!isDragging && !isHiddenDocked && containerView != null) {
+                                longPressTriggered = true
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                toggleQuickMenu()
+                            }
+                        }
+                        longPressRunnable = lpRunnable
+                        mainHandler.postDelayed(lpRunnable, LONG_PRESS_MENU_MS)
+                    }
                     true
                 }
 
@@ -237,6 +317,8 @@ class FloatingMicOverlay(
                     val dy = (event.rawY - downRawY).toInt()
                     if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         isDragging = true
+                        cancelPendingLongPress()
+                        hideQuickMenu()
                     }
                     if (!isDragging) return@setOnTouchListener true
 
@@ -254,7 +336,7 @@ class FloatingMicOverlay(
                         val tabH = dp(48)
                         params.y = (initialY + dy).coerceIn(dp(40), (liveH - tabH - dp(40)).coerceAtLeast(dp(40)))
                     } else {
-                        val size = dp(48)
+                        val size = dp(micSizeDp.coerceAtLeast(48))
                         params.x = (initialX + dx).coerceIn(0, (liveW - size).coerceAtLeast(0))
                         params.y = (initialY + dy).coerceIn(dp(36), (liveH - size - dp(36)).coerceAtLeast(dp(36)))
 
@@ -280,8 +362,15 @@ class FloatingMicOverlay(
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cancelPendingLongPress()
                     if (wasPreviewingHide) {
                         wasPreviewingHide = false
+                    }
+
+                    if (longPressTriggered) {
+                        longPressTriggered = false
+                        view.alpha = restAlphaForState()
+                        return@setOnTouchListener true
                     }
 
                     val totalDx = abs(event.rawX - downRawX)
@@ -302,7 +391,11 @@ class FloatingMicOverlay(
                         view.alpha = restAlphaForState()
                         if (isTap) {
                             view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            onMicTap()
+                            if (quickMenuView != null) {
+                                hideQuickMenu()
+                            } else {
+                                onMicTap()
+                            }
                         } else {
                             val hideTriggerZone = dp(24)
                             if (event.rawX <= hideTriggerZone) {
@@ -312,12 +405,19 @@ class FloatingMicOverlay(
                                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                 dockHiddenAtEdge(onLeft = false, updateWindow = true)
                             } else {
-                                val size = dp(48)
+                                val size = dp(micSizeDp.coerceAtLeast(48))
                                 val onLeftHalf = (params.x + size / 2) < liveW / 2
                                 dockedOnLeft = onLeftHalf
-                                val targetX = if (onLeftHalf) edgeMargin else (liveW - size - edgeMargin).coerceAtLeast(0)
                                 savePosition(liveH)
-                                animateXTo(targetX)
+                                if (autoEdgeSnap) {
+                                    val targetX = if (onLeftHalf) edgeMargin else (liveW - size - edgeMargin).coerceAtLeast(0)
+                                    animateXTo(targetX)
+                                } else {
+                                    runCatching { windowManager.updateViewLayout(view, params) }
+                                    if (captionView != null) {
+                                        positionCaptionView(updateWindow = true)
+                                    }
+                                }
                             }
                         }
                     }
@@ -339,7 +439,7 @@ class FloatingMicOverlay(
     }
 
     private fun restAlphaForState(): Float = when (visualState) {
-        FloatingMicVisualState.INACTIVE_GRAYSCALE -> 0.58f
+        FloatingMicVisualState.INACTIVE_GRAYSCALE -> idleOpacity.coerceIn(0.25f, 1.0f)
         FloatingMicVisualState.ACTIVE_READY,
         FloatingMicVisualState.LISTENING,
         FloatingMicVisualState.PROCESSING -> 1.0f
@@ -452,7 +552,7 @@ class FloatingMicOverlay(
         } else {
             "#8E95A5"
         }
-        container.alpha = if (active) 0.94f else 0.56f
+        container.alpha = if (active) 0.94f else idleOpacity.coerceIn(0.25f, 1.0f)
         container.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadii = radii
@@ -503,7 +603,7 @@ class FloatingMicOverlay(
         snapAnimator?.cancel()
         isHiddenDocked = false
 
-        val expandedSize = dp(48)
+        val expandedSize = dp(micSizeDp.coerceAtLeast(48))
         val edgeMargin = dp(8)
         applyExpandedAppearance()
 
@@ -626,7 +726,7 @@ class FloatingMicOverlay(
         val tv = captionView ?: return
         val cParams = captionParams ?: return
         val (liveW, liveH) = getScreenBounds()
-        val bubbleSize = dp(48)
+        val bubbleSize = dp(micSizeDp.coerceAtLeast(48))
         val gap = dp(8)
         val margin = dp(8)
 
@@ -654,6 +754,164 @@ class FloatingMicOverlay(
         }
     }
 
+    private fun cancelPendingLongPress() {
+        longPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        longPressRunnable = null
+    }
+
+    private fun toggleQuickMenu() {
+        if (quickMenuView != null) {
+            hideQuickMenu()
+        } else {
+            showQuickMenu()
+        }
+    }
+
+    private fun showQuickMenu() {
+        val micParams = layoutParams ?: return
+        if (!Settings.canDrawOverlays(context) || isHiddenDocked) return
+        hideQuickMenu()
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val menu = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            elevation = dpF(10)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(16)
+                setColor(Color.parseColor("#F20B101B"))
+                setStroke(dp(1).coerceAtLeast(2), Color.parseColor("#D4AF37"))
+            }
+        }
+
+        fun makeActionChip(label: String, textHex: String = "#F8FAFC", onClick: () -> Unit): TextView {
+            return TextView(context).apply {
+                text = label
+                setTextColor(Color.parseColor(textHex))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = dp(44)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                contentDescription = label
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dpF(10)
+                    setColor(Color.parseColor("#1AFFFFFF"))
+                }
+                setOnClickListener {
+                    hideQuickMenu()
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    onClick()
+                }
+            }
+        }
+
+        val lpRow = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) }
+
+        menu.addView(makeActionChip("Summarize Screen") { onSummarizeScreen() }, lpRow)
+        menu.addView(makeActionChip("Read Messages") { onReadNotifications() }, lpRow)
+
+        val routinesRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        val routineSpecs = topRoutineItems.take(3).ifEmpty {
+            listOf(
+                "Morning" to "builtin_morning",
+                "Drive" to "builtin_driving",
+                "Sleep" to "builtin_sleep"
+            )
+        }
+        routineSpecs.forEachIndexed { idx, (label, id) ->
+            val shortLabel = label.replace(" Mode", "", ignoreCase = true).trim().ifEmpty { label }.take(9)
+            val btn = makeActionChip(shortLabel, "#FDE68A") { onRunRoutineById(id) }.apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                contentDescription = "Run $label"
+            }
+            val rlp = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                if (idx < routineSpecs.lastIndex) marginEnd = dp(4)
+            }
+            routinesRow.addView(btn, rlp)
+        }
+        menu.addView(routinesRow)
+
+        menu.addView(
+            makeActionChip("Sleep Mic", "#FCA5A5") { onSleepSession() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val menuW = dp(204)
+        menu.measure(
+            View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(320), View.MeasureSpec.AT_MOST)
+        )
+        val menuH = menu.measuredHeight.coerceIn(dp(140), dp(280))
+        val (liveW, liveH) = getScreenBounds()
+        val bubbleSize = dp(micSizeDp.coerceAtLeast(48))
+        val gap = dp(8)
+        val margin = dp(8)
+        val placeRight = (micParams.x + bubbleSize / 2) < liveW / 2
+        val targetX = if (placeRight) {
+            (micParams.x + bubbleSize + gap).coerceAtMost((liveW - menuW - margin).coerceAtLeast(margin))
+        } else {
+            (micParams.x - gap - menuW).coerceAtLeast(margin)
+        }
+        val targetY = (micParams.y + (bubbleSize - menuH) / 2)
+            .coerceIn(dp(36), (liveH - menuH - dp(36)).coerceAtLeast(dp(36)))
+
+        val mParams = WindowManager.LayoutParams(
+            menuW,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = targetX
+            y = targetY
+        }
+
+        quickMenuView = menu
+        quickMenuParams = mParams
+        if (runCatching { windowManager.addView(menu, mParams) }.isFailure) {
+            quickMenuView = null
+            quickMenuParams = null
+        }
+    }
+
+    private fun hideQuickMenu() {
+        val v = quickMenuView ?: return
+        quickMenuView = null
+        quickMenuParams = null
+        runCatching { windowManager.removeViewImmediate(v) }
+    }
+
     private fun hideCaptionView() {
         val tv = captionView ?: return
         captionView = null
@@ -666,6 +924,8 @@ class FloatingMicOverlay(
             mainHandler.post { hide() }
             return
         }
+        cancelPendingLongPress()
+        hideQuickMenu()
         snapAnimator?.cancel()
         snapAnimator = null
         stopPulse()
@@ -682,5 +942,6 @@ class FloatingMicOverlay(
         private const val KEY_DOCKED_HIDDEN = "mic_docked_hidden"
         private const val KEY_DOCKED_LEFT = "mic_docked_left"
         private const val KEY_Y_FRACTION = "mic_y_fraction"
+        private const val LONG_PRESS_MENU_MS = 420L
     }
 }

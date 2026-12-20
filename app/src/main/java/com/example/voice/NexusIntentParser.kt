@@ -909,9 +909,17 @@ object NexusIntentParser {
             .replace(Regex("\\bface\\s+book\\b"), "facebook")
             .replace(Regex("\\bvoice\\s+lock\\b"), "voicelock")
             .replace(Regex("\\baudio\\s+lock\\b"), "audiolock")
-            .replace(Regex("\\b(khol\\s+de|kholna)\\b"), "kholo")
-            .replace(Regex("\\b(bhej\\s+de|bhejna)\\b"), "bhejo")
-            .replace(Regex("\\b(dikha\\s+do|dikhana)\\b"), "dikhao")
+            .replace(Regex("\\b(khol\\s+de|kholna|kholiye|khul\\s+ja|khol\\s+do)\\b"), "kholo")
+            .replace(Regex("\\b(bhej\\s+de|bhejna|bhejiye|bhej\\s+do)\\b"), "bhejo")
+            .replace(Regex("\\b(dikha\\s+do|dikhana|dikhaiye|dikha\\s+de)\\b"), "dikhao")
+            .replace(Regex("\\b(chalu\\s+kar\\s+do|chalu\\s+kar|chaalu\\s+karo|on\\s+kar\\s+do)\\b"), "on karo")
+            .replace(Regex("\\b(band\\s+kar\\s+do|band\\s+kar|off\\s+kar\\s+do)\\b"), "off karo")
+            .replace(Regex("\\b(bata\\s+do|batana|bataiye)\\b"), "batao")
+            .replace(Regex("\\b(laga\\s+do|baja\\s+do|bajao|sunao)\\b"), "play")
+            .replace(Regex("\\b(dhoondh|dhoondho|dhundh|dhundho|khojo)\\b"), "search")
+            .replace(Regex("\\b(waapas|vaapas)\\b"), "wapas")
+            .replace(Regex("\\b(niche)\\b"), "neeche")
+            .replace(Regex("\\b(pichhla|pichla)\\b"), "previous")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
@@ -928,7 +936,11 @@ object NexusIntentParser {
                 "okay $wake ",
                 "hi $wake ",
                 "hello $wake ",
+                "hello ji $wake ",
+                "arey $wake ",
+                "bhai $wake ",
                 "suno $wake ",
+                "sun na $wake ",
                 "sun $wake ",
                 "oye $wake ",
                 "yo $wake ",
@@ -946,7 +958,11 @@ object NexusIntentParser {
                 "okay $wake",
                 "hi $wake",
                 "hello $wake",
+                "hello ji $wake",
+                "arey $wake",
+                "bhai $wake",
                 "suno $wake",
+                "sun na $wake",
                 "oye $wake",
                 "yo $wake"
             )

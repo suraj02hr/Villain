@@ -215,6 +215,7 @@ fun NexusRootApp(viewModel: NexusViewModel) {
     val pinnedFavorites by viewModel.pinnedFavorites.collectAsStateWithLifecycle()
     val failedCommands by viewModel.failedCommands.collectAsStateWithLifecycle()
     val lastCrashSnapshot by viewModel.lastCrashSnapshot.collectAsStateWithLifecycle()
+    val routines by viewModel.routines.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val openAccessibilitySettings: () -> Unit = {
         runCatching {
@@ -226,11 +227,16 @@ fun NexusRootApp(viewModel: NexusViewModel) {
         }
     }
     var deviceScreenLockAvailable by remember { mutableStateOf(viewModel.isDeviceScreenLockSet()) }
+    var notificationListenerGranted by remember {
+        mutableStateOf(com.example.service.NexusNotificationListenerService.isPermissionGranted(context))
+    }
     var pendingStepUpApprovalAction by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                notificationListenerGranted =
+                    com.example.service.NexusNotificationListenerService.isPermissionGranted(context)
                 viewModel.refreshSystemSnapshot()
                 viewModel.loadInstalledApps()
                 deviceScreenLockAvailable = viewModel.isDeviceScreenLockSet()
@@ -739,7 +745,21 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             onRemoveFavorite = viewModel::removePinnedFavorite,
                             onDismissFailedCommand = viewModel::dismissFailedCommand,
                             onClearAllFailedCommands = viewModel::clearAllFailedCommands,
-                            onDismissCrashReport = viewModel::dismissCrashReport
+                            onDismissCrashReport = viewModel::dismissCrashReport,
+                            routines = routines,
+                            onRunRoutine = viewModel::runRoutine,
+                            onSaveRoutine = viewModel::saveCustomRoutine,
+                            onDeleteRoutine = viewModel::deleteCustomRoutine,
+                            notificationListenerGranted = notificationListenerGranted,
+                            onOpenNotificationListenerSettings = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }
+                            }
                         )
                     }
 
@@ -833,7 +853,13 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                             onDeleteContactAlias = { id ->
                                 requireOwnerEdit { viewModel.deleteContactAlias(id) }
                             },
-                            onOpenAccessibilitySettings = openAccessibilitySettings
+                            onOpenAccessibilitySettings = openAccessibilitySettings,
+                            onSetStrictOnDeviceOnly = viewModel::setStrictOnDeviceOnly,
+                            onSetFloatingMicSizeDp = viewModel::setFloatingMicSizeDp,
+                            onSetFloatingMicIdleOpacity = viewModel::setFloatingMicIdleOpacity,
+                            onSetFloatingMicAutoEdgeSnap = viewModel::setFloatingMicAutoEdgeSnap,
+                            onExportBackup = viewModel::exportEncryptedBackup,
+                            onImportBackup = viewModel::importEncryptedBackup
                         )
                     }
                 }
