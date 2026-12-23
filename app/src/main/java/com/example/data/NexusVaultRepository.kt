@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.local.AuditLogEntity
@@ -114,6 +115,12 @@ class NexusVaultRepository(
         val FLOATING_MIC_IDLE_OPACITY = floatPreferencesKey("floating_mic_idle_opacity")
         val FLOATING_MIC_AUTO_EDGE_SNAP = booleanPreferencesKey("floating_mic_auto_edge_snap")
         val CUSTOM_ROUTINES_JSON = stringPreferencesKey("custom_routines_json_v1")
+        val HISTORY_RETENTION_HOURS = intPreferencesKey("history_retention_hours_v1")
+    }
+
+    val historyRetentionHoursFlow: Flow<Int> = context.nexusDataStore.data.map { prefs ->
+        val raw = prefs[Keys.HISTORY_RETENTION_HOURS] ?: 168
+        if (raw == 0 || raw == 24 || raw == 168) raw else 168
     }
 
     val customRoutinesFlow: Flow<List<NexusRoutine>> = context.nexusDataStore.data.map { prefs ->
@@ -276,6 +283,20 @@ class NexusVaultRepository(
     }
 
     suspend fun clearAuditLogsOnly() = dao.clearAuditLogs()
+
+    suspend fun updateHistoryRetentionHours(hours: Int) {
+        val valid = if (hours == 0 || hours == 24 || hours == 168) hours else 168
+        context.nexusDataStore.edit { it[Keys.HISTORY_RETENTION_HOURS] = valid }
+        if (valid > 0) {
+            pruneExpiredAuditLogs(valid)
+        }
+    }
+
+    suspend fun pruneExpiredAuditLogs(retentionHours: Int) {
+        if (retentionHours <= 0) return
+        val cutoff = System.currentTimeMillis() - (retentionHours.toLong() * 3_600_000L)
+        dao.deleteAuditLogsOlderThan(cutoff)
+    }
 
     suspend fun updateWakeWord(wakeWord: String) {
         val normalized = wakeWord.trim().ifEmpty { "Nexus" }

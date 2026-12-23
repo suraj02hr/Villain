@@ -261,6 +261,12 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         initialValue = emptyList()
     )
 
+    val historyRetentionHours: StateFlow<Int> = repository.historyRetentionHoursFlow.stateIn(
+        scope = runtimeScope,
+        started = SharingStarted.Eagerly,
+        initialValue = 168
+    )
+
     val routines: StateFlow<List<NexusRoutine>> = repository.customRoutinesFlow
         .map { custom -> NexusRoutine.mergeWithBuiltIns(custom) }
         .stateIn(
@@ -2409,6 +2415,7 @@ class NexusAgentRuntime private constructor(private val app: Application) {
                 outcome = result.title,
                 ownerVerified = voiceLockDecision?.authorized ?: _speakerAuth.value.isSessionUnlocked
             )
+            repository.pruneExpiredAuditLogs(historyRetentionHours.value)
         }
 
         if (_isAgentSessionActive.value && result.ambiguousContacts.isEmpty()) {
@@ -3765,6 +3772,12 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         runtimeScope.launch(Dispatchers.IO) {
             runCatching { repository.saveCustomRoutine(routine) }
             NexusAppWidgetProvider.refreshAllWidgets(app)
+            com.example.service.RoutineTriggerScheduler.syncSchedules(
+                app,
+                NexusRoutine.mergeWithBuiltIns(
+                    (routines.value.filterNot { it.isBuiltIn || it.id == routine.id } + routine)
+                )
+            )
         }
     }
 
@@ -3772,6 +3785,22 @@ class NexusAgentRuntime private constructor(private val app: Application) {
         runtimeScope.launch(Dispatchers.IO) {
             runCatching { repository.deleteCustomRoutine(routineId) }
             NexusAppWidgetProvider.refreshAllWidgets(app)
+            com.example.service.RoutineTriggerScheduler.syncSchedules(
+                app,
+                routines.value.filterNot { it.id == routineId }
+            )
+        }
+    }
+
+    fun setHistoryRetentionHours(hours: Int) {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.updateHistoryRetentionHours(hours) }
+        }
+    }
+
+    fun clearCommandHistory() {
+        runtimeScope.launch(Dispatchers.IO) {
+            runCatching { repository.clearAuditLogsOnly() }
         }
     }
 

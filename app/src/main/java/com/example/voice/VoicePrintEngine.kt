@@ -284,6 +284,8 @@ object VoicePrintEngine {
     const val VECTOR_DIM = 28
     private const val BAND_COUNT = 16
     private const val MIN_VOICED_RMS = 115.0
+    private const val MEDIA_FLOOR_TRIGGER_RMS = 220.0
+    private const val MIN_VOCAL_BAND_RATIO_MEDIA = 0.48f
 
     // 16 Mel/Bark-spaced probe frequencies from 150 Hz to 6400 Hz
     private val bandFrequencies = floatArrayOf(
@@ -420,15 +422,46 @@ object VoicePrintEngine {
 
         val frameRmsValues = DoubleArray(frames.size) { computeRms(frames[it]) }
         val sortedRms = frameRmsValues.sortedArray()
-        val noiseFloorRms = sortedRms[(sortedRms.size * 0.05).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val p05Floor = sortedRms[(sortedRms.size * 0.05).toInt().coerceIn(0, sortedRms.lastIndex)]
             .coerceAtLeast(18.0)
-
+        val p20Floor = sortedRms[(sortedRms.size * 0.20).toInt().coerceIn(0, sortedRms.lastIndex)]
+            .coerceAtLeast(18.0)
         val maxRms = sortedRms.last()
-        // Adaptive voice threshold scales mildly with ambient noise floor without filtering out continuous voiced bursts
-        val adaptiveThreshold = (noiseFloorRms * 2.2)
-            .coerceAtMost(maxRms * 0.65)
-            .coerceAtLeast(MIN_VOICED_RMS)
-        val voicedIndices = frameRmsValues.indices.filter { frameRmsValues[it] > adaptiveThreshold }
+
+        // Detect continuous background video/reel audio (elevated steady floor WITHOUT hard clipping/DC replay distortion)
+        val clippedFrameCount = frames.count { f ->
+            var clipped = 0
+            for (s in f) if (abs(s.toInt()) >= 32100) clipped++
+            clipped > f.size / 20
+        }
+        val avgAbsDc = frames.map { f -> abs(f.average()) }.average()
+        val looksLikeReplayDistortion = clippedFrameCount >= 2 || avgAbsDc > 900.0
+        val elevatedMediaFloor = !looksLikeReplayDistortion &&
+            p05Floor > MEDIA_FLOOR_TRIGGER_RMS &&
+            maxRms >= p20Floor * 1.45
+        val noiseFloorRms = if (elevatedMediaFloor) p20Floor else p05Floor
+
+        val adaptiveThreshold = if (elevatedMediaFloor) {
+            // Over playing reels, use a softer multiplier so normal speech isn't starved
+            (noiseFloorRms * 1.45)
+                .coerceAtMost(maxRms * 0.62)
+                .coerceAtLeast(MIN_VOICED_RMS)
+        } else {
+            (noiseFloorRms * 2.2)
+                .coerceAtMost(maxRms * 0.65)
+                .coerceAtLeast(MIN_VOICED_RMS)
+        }
+
+        val candidateIndices = frameRmsValues.indices.filter { frameRmsValues[it] > adaptiveThreshold }
+        val voicedIndices = if (elevatedMediaFloor && candidateIndices.size > 6) {
+            // Filter out bass-heavy reel music frames lacking human vocal-band dominance (300-3400 Hz)
+            val speechDominant = candidateIndices.filter { idx ->
+                vocalBandRatio(frames[idx]) >= MIN_VOCAL_BAND_RATIO_MEDIA
+            }
+            if (speechDominant.size >= 4) speechDominant else candidateIndices
+        } else {
+            candidateIndices
+        }
         val voicedFrames = voicedIndices.map { frames[it] }
 
         if (voicedFrames.size < 4) {
@@ -441,10 +474,22 @@ object VoicePrintEngine {
             )
         }
 
-        val voicedPeakRms = voicedIndices.maxOf { frameRmsValues[it] }
-        val snrDb = (20.0 * log10((voicedPeakRms / noiseFloorRms).coerceAtLeast(1.0))).toFloat().coerceIn(0f, 60f)
+        // Estimate background band profile from the quietest frames when media playback is elevated
+        val backgroundBandFloor: FloatArray? = if (elevatedMediaFloor && frames.size >= 8) {
+            val quietCount = (frames.size / 5).coerceIn(2, 6)
+            val quietFrames = frameRmsValues.indices
+                .sortedBy { frameRmsValues[it] }
+                .take(quietCount)
+                .map { frames[it] }
+            estimateBackgroundBandFloor(quietFrames)
+        } else {
+            null
+        }
 
-        val stats = extractDetailedAcousticStats(frames, voicedFrames)
+        val voicedPeakRms = voicedIndices.maxOf { frameRmsValues[it] }
+        val snrDb = (20.0 * log10((voicedPeakRms / p05Floor).coerceAtLeast(1.0))).toFloat().coerceIn(0f, 60f)
+
+        val stats = extractDetailedAcousticStats(frames, voicedFrames, backgroundBandFloor)
         val antiSpoof = evaluateAntiSpoofing(frames, voicedFrames, stats, snrDb)
 
         return AcousticCaptureResult(
@@ -481,7 +526,8 @@ object VoicePrintEngine {
 
     private fun extractDetailedAcousticStats(
         allFrames: List<ShortArray>,
-        voiced: List<ShortArray>
+        voiced: List<ShortArray>,
+        backgroundBandFloor: FloatArray? = null
     ): DetailedAcousticStats {
         val accum = FloatArray(VECTOR_DIM)
         val bandMagsPrev = FloatArray(BAND_COUNT)
@@ -555,7 +601,12 @@ object VoicePrintEngine {
             var cumMag = 0f
 
             for (b in 0 until BAND_COUNT) {
-                val mag = computeBandMagnitude(windowed, bandFrequencies[b])
+                val rawPreMag = computeBandMagnitude(windowed, bandFrequencies[b])
+                val mag = if (backgroundBandFloor != null) {
+                    (rawPreMag - backgroundBandFloor[b] * 0.45f).coerceAtLeast(rawPreMag * 0.18f)
+                } else {
+                    rawPreMag
+                }
                 val rawMag = computeBandMagnitude(unemphWindowed, bandFrequencies[b])
                 curMags[b] = mag
                 rawMags[b] = rawMag
@@ -921,6 +972,54 @@ object VoicePrintEngine {
 
     fun computeRmsDb(samples: ShortArray): Float {
         return rmsToDb(computeRms(samples))
+    }
+
+    /**
+     * Measures how strongly a frame concentrates energy inside the 310 Hz - 3700 Hz
+     * human speech band versus sub-bass/music boom (< 220 Hz) and hiss.
+     */
+    fun vocalBandRatio(pcm: ShortArray): Float {
+        val len = pcm.size.coerceAtMost(FRAME_SIZE)
+        if (len < 16) return 0f
+        var mean = 0f
+        for (i in 0 until len) mean += pcm[i] / 32768f
+        mean /= len
+        val norm = (computeRms(pcm).toFloat() / 32768f).coerceAtLeast(0.004f)
+        val windowed = FloatArray(len) { i -> ((pcm[i] / 32768f) - mean) / norm * hannWindow[i] * 0.25f }
+        var vocalEnergy = 0f
+        var totalEnergy = 1e-6f
+        for (b in 0 until BAND_COUNT) {
+            val mag = computeBandMagnitude(windowed, bandFrequencies[b])
+            totalEnergy += mag
+            if (b in 2..12) {
+                vocalEnergy += mag
+            }
+        }
+        return (vocalEnergy / totalEnergy).coerceIn(0f, 1f)
+    }
+
+    private fun estimateBackgroundBandFloor(quietFrames: List<ShortArray>): FloatArray {
+        val accum = FloatArray(BAND_COUNT)
+        if (quietFrames.isEmpty()) return accum
+        quietFrames.forEach { pcm ->
+            val len = pcm.size.coerceAtMost(FRAME_SIZE)
+            val norm = (computeRms(pcm).toFloat() / 32768f).coerceAtLeast(0.004f)
+            var prev = 0f
+            val preEmphWin = FloatArray(len) { i ->
+                val dcRemoved = (pcm[i] / 32768f) / norm
+                val pe = dcRemoved - 0.92f * prev
+                prev = dcRemoved
+                pe * hannWindow[i] * 0.25f
+            }
+            for (b in 0 until BAND_COUNT) {
+                accum[b] += computeBandMagnitude(preEmphWin, bandFrequencies[b])
+            }
+        }
+        val denom = quietFrames.size.toFloat()
+        for (b in 0 until BAND_COUNT) {
+            accum[b] /= denom
+        }
+        return accum
     }
 
     private fun normalizeL2(v: FloatArray): FloatArray {

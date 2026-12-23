@@ -216,6 +216,8 @@ fun NexusRootApp(viewModel: NexusViewModel) {
     val failedCommands by viewModel.failedCommands.collectAsStateWithLifecycle()
     val lastCrashSnapshot by viewModel.lastCrashSnapshot.collectAsStateWithLifecycle()
     val routines by viewModel.routines.collectAsStateWithLifecycle()
+    val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
+    val historyRetentionHours by viewModel.historyRetentionHours.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val openAccessibilitySettings: () -> Unit = {
         runCatching {
@@ -759,7 +761,11 @@ fun NexusRootApp(viewModel: NexusViewModel) {
                                         }
                                     )
                                 }
-                            }
+                            },
+                            auditLogs = auditLogs,
+                            historyRetentionHours = historyRetentionHours,
+                            onSetHistoryRetentionHours = viewModel::setHistoryRetentionHours,
+                            onClearHistory = viewModel::clearCommandHistory
                         )
                     }
 

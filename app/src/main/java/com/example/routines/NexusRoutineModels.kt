@@ -1,15 +1,42 @@
 package com.example.routines
 
+import java.util.Locale
+
 /**
- * Multi-step voice routine supporting both built-in presets and user-editable custom macros.
+ * Multi-step voice routine supporting both built-in presets, user-editable custom macros,
+ * and optional automatic triggers (daily schedule and Bluetooth/car audio connection).
  */
 data class NexusRoutine(
     val id: String,
     val name: String,
     val triggerPhrases: List<String>,
     val steps: List<String>,
-    val isBuiltIn: Boolean = false
+    val isBuiltIn: Boolean = false,
+    val scheduleEnabled: Boolean = false,
+    val scheduleHour: Int? = null,
+    val scheduleMinute: Int? = null,
+    val triggerOnBluetooth: Boolean = false,
+    val bluetoothDeviceFilter: String? = null
 ) {
+    fun hasSmartTrigger(): Boolean {
+        val hasSchedule = scheduleEnabled && scheduleHour != null && scheduleMinute != null
+        return hasSchedule || triggerOnBluetooth
+    }
+
+    fun triggerBadgeSummary(): String? {
+        val parts = mutableListOf<String>()
+        if (scheduleEnabled && scheduleHour != null && scheduleMinute != null) {
+            val hh = scheduleHour.coerceIn(0, 23)
+            val mm = scheduleMinute.coerceIn(0, 59)
+            parts.add(String.format(Locale.US, "%02d:%02d daily", hh, mm))
+        }
+        if (triggerOnBluetooth) {
+            val filter = bluetoothDeviceFilter?.trim().orEmpty()
+            parts.add(if (filter.isNotEmpty()) "BT: $filter" else "BT: Any")
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+    }
+
     fun matchesUtterance(rawInput: String, wakeWord: String = "Nexus"): Boolean {
         val cleaned = normalizePhrase(rawInput, wakeWord)
         if (cleaned.isEmpty()) return false
@@ -93,11 +120,17 @@ data class NexusRoutine(
                 val cleanTriggers = r.triggerPhrases.map(::sanitizeToken)
                     .filter { it.isNotEmpty() }
                     .ifEmpty { listOf(cleanName.lowercase()) }
+                val cleanBtFilter = r.bluetoothDeviceFilter?.let(::sanitizeToken).orEmpty()
                 listOf(
                     cleanId,
                     cleanName,
                     cleanTriggers.joinToString(ITEM_SEP),
-                    cleanSteps.joinToString(ITEM_SEP)
+                    cleanSteps.joinToString(ITEM_SEP),
+                    if (r.scheduleEnabled) "1" else "0",
+                    r.scheduleHour?.coerceIn(0, 23)?.toString().orEmpty(),
+                    r.scheduleMinute?.coerceIn(0, 59)?.toString().orEmpty(),
+                    if (r.triggerOnBluetooth) "1" else "0",
+                    cleanBtFilter
                 ).joinToString(FIELD_SEP)
             }.joinToString(RECORD_SEP)
         }
@@ -114,12 +147,24 @@ data class NexusRoutine(
                     .ifEmpty { listOf(name.lowercase()) }
                 val steps = fields[3].split(ITEM_SEP).map { it.trim() }.filter { it.isNotEmpty() }
                 if (steps.isEmpty()) return@mapIndexedNotNull null
+
+                val scheduleEnabled = fields.getOrNull(4) == "1"
+                val scheduleHour = fields.getOrNull(5)?.toIntOrNull()?.takeIf { it in 0..23 }
+                val scheduleMinute = fields.getOrNull(6)?.toIntOrNull()?.takeIf { it in 0..59 }
+                val triggerOnBt = fields.getOrNull(7) == "1"
+                val btFilter = fields.getOrNull(8)?.trim()?.takeIf { it.isNotEmpty() }
+
                 NexusRoutine(
                     id = id,
                     name = name,
                     triggerPhrases = triggers,
                     steps = steps,
-                    isBuiltIn = false
+                    isBuiltIn = false,
+                    scheduleEnabled = scheduleEnabled && scheduleHour != null && scheduleMinute != null,
+                    scheduleHour = scheduleHour,
+                    scheduleMinute = scheduleMinute,
+                    triggerOnBluetooth = triggerOnBt,
+                    bluetoothDeviceFilter = btFilter
                 )
             }
         }
@@ -141,6 +186,68 @@ data class NexusRoutine(
             wakeWord: String
         ): NexusRoutine? {
             return routines.firstOrNull { it.matchesUtterance(rawInput, wakeWord) }
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin evaluator for smart routine triggers (daily schedule and Bluetooth/car audio).
+ */
+object RoutineTriggerMatcher {
+
+    fun parseTimeText(input: String): Pair<Int, Int>? {
+        val cleaned = input.trim()
+        if (cleaned.isEmpty()) return null
+        val match = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(cleaned) ?: return null
+        val hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: return null
+        if (hour !in 0..23 || minute !in 0..59) return null
+        return hour to minute
+    }
+
+    fun formatTimeText(hour: Int?, minute: Int?): String {
+        if (hour == null || minute == null) return ""
+        return String.format(Locale.US, "%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+    }
+
+    fun matchesSchedule(
+        routine: NexusRoutine,
+        hour: Int,
+        minute: Int,
+        dayKey: Int,
+        lastTriggeredDayKey: Int?
+    ): Boolean {
+        if (!routine.scheduleEnabled) return false
+        val targetH = routine.scheduleHour ?: return false
+        val targetM = routine.scheduleMinute ?: return false
+        if (lastTriggeredDayKey == dayKey) return false
+        return targetH == hour && targetM == minute
+    }
+
+    fun matchesBluetooth(
+        routine: NexusRoutine,
+        connectedDeviceName: String?
+    ): Boolean {
+        if (!routine.triggerOnBluetooth) return false
+        val filter = routine.bluetoothDeviceFilter?.trim().orEmpty()
+        if (filter.isEmpty()) return true
+        val actual = connectedDeviceName?.trim().orEmpty()
+        if (actual.isEmpty()) return false
+        return actual.contains(filter, ignoreCase = true)
+    }
+
+    fun findBluetoothMatch(
+        routines: List<NexusRoutine>,
+        connectedDeviceName: String?
+    ): NexusRoutine? {
+        val deviceSpecific = routines.firstOrNull { r ->
+            r.triggerOnBluetooth &&
+                !r.bluetoothDeviceFilter.isNullOrBlank() &&
+                matchesBluetooth(r, connectedDeviceName)
+        }
+        if (deviceSpecific != null) return deviceSpecific
+        return routines.firstOrNull { r ->
+            r.triggerOnBluetooth && r.bluetoothDeviceFilter.isNullOrBlank()
         }
     }
 }

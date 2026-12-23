@@ -6,11 +6,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -94,6 +96,7 @@ class NexusSpeechEngine(
     }
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + engineErrorHandler)
     private val parallelAudioTap = ParallelAudioTap()
+    private val mediaSafeSpeechPipe = MediaSafeSpeechPipe()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var activeFocusRequest: AudioFocusRequest? = null
 
@@ -122,6 +125,10 @@ class NexusSpeechEngine(
     }
 
     private var preferOfflineOnly: Boolean = false
+    private var preserveMediaPlayback: Boolean = false
+    private var usingAudioSourcePipe: Boolean = false
+    private var retriedWithoutPipe: Boolean = false
+    private var audioSourcePipeSupported: Boolean = true
 
     fun startListening(
         languagePref: String = "AUTO",
@@ -158,10 +165,23 @@ class NexusSpeechEngine(
         isBackgroundOverlaySession = fromBackgroundOverlay
         preferOfflineOnly = preferOffline
 
-        // Interrupt any active TTS and use gentle ducking so video playback isn't paused unnecessarily
+        // Interrupt any active TTS without touching external video/reel audio focus
         onBeforeStartListening()
         parallelAudioTap.stopAndWipeRaw()
-        requestTransientVoiceFocus(gentleDuckOnly = fromBackgroundOverlay)
+        mediaSafeSpeechPipe.stopAndWipeRaw()
+
+        val isMediaPlaying = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
+        val shouldRequestFocus = MediaSafeAudioPolicy.shouldRequestAudioFocus(
+            fromBackgroundOverlay = fromBackgroundOverlay,
+            isMediaPlaying = isMediaPlaying
+        )
+        preserveMediaPlayback = !shouldRequestFocus
+        if (shouldRequestFocus) {
+            requestTransientVoiceFocus(gentleDuckOnly = true)
+        } else {
+            // Never request AudioFocus when watching Reels/videos or using the floating overlay
+            abandonVoiceFocus()
+        }
 
         val localeTag = resolveLocaleTag(languagePref)
 
@@ -198,6 +218,8 @@ class NexusSpeechEngine(
         hasDispatchedSessionResult = false
         retriedBusy = false
         retriedOfflineOnNetworkError = false
+        retriedWithoutPipe = false
+        usingAudioSourcePipe = false
         sessionStartMs = now
 
         _state.value = _state.value.copy(
@@ -209,7 +231,32 @@ class NexusSpeechEngine(
             errorMessage = null
         )
 
-        if (enableParallelVoiceLockTap) {
+        if (!fromBackgroundOverlay) {
+            com.example.service.NexusHapticHelper.pulseSoft(context)
+        }
+
+        val shouldPipe = MediaSafeAudioPolicy.shouldUseAudioSourcePipe(
+            sdkInt = Build.VERSION.SDK_INT,
+            pipeSupported = audioSourcePipeSupported,
+            preserveMediaPlayback = preserveMediaPlayback,
+            needsVoiceLockCapture = enableParallelVoiceLockTap
+        )
+
+        var pipeReadFd: ParcelFileDescriptor? = null
+        if (shouldPipe) {
+            pipeReadFd = mediaSafeSpeechPipe.start(
+                scope = engineScope,
+                retainFramesForVoiceLock = enableParallelVoiceLockTap,
+                onRmsLevel = { level ->
+                    if (_state.value.isListening) {
+                        _state.value = _state.value.copy(rmsNormalized = level)
+                    }
+                }
+            )
+            usingAudioSourcePipe = pipeReadFd != null
+        }
+
+        if (!usingAudioSourcePipe && enableParallelVoiceLockTap) {
             parallelAudioTap.start(engineScope)
         }
 
@@ -218,13 +265,27 @@ class NexusSpeechEngine(
                 sr.cancel()
             }
             isRecognizerBusy = true
-            sr.startListening(buildRecognizerIntent(languagePref, preferOffline = preferOfflineOnly))
+            sr.startListening(
+                buildRecognizerIntent(
+                    languagePref = languagePref,
+                    preferOffline = preferOfflineOnly,
+                    audioSourceReadFd = pipeReadFd
+                )
+            )
         }.onFailure { err ->
             isRecognizerBusy = false
             abandonVoiceFocus()
             Log.e(SPEECH_TAG, "Failed to start SpeechRecognizer", err)
             recordError(-1, "Start failed: ${err.javaClass.simpleName}")
             parallelAudioTap.stopAndWipeRaw()
+            mediaSafeSpeechPipe.stopAndWipeRaw()
+            val failedWithPipe = usingAudioSourcePipe
+            usingAudioSourcePipe = false
+            if (failedWithPipe) {
+                audioSourcePipeSupported = false
+                retryStandardWithoutPipe(languagePref, enableParallelVoiceLockTap, preferOfflineOnly)
+                return@onFailure
+            }
             destroyRecognizer()
             _state.value = _state.value.copy(
                 isListening = false,
@@ -236,6 +297,36 @@ class NexusSpeechEngine(
                 onBackgroundError(-1, "Background microphone start failed.")
             } else {
                 onNeedActivityFallback(buildRecognizerIntent(languagePref, preferOffline = false))
+            }
+        }
+    }
+
+    private fun retryStandardWithoutPipe(
+        languagePref: String,
+        enableParallelVoiceLockTap: Boolean,
+        preferOffline: Boolean
+    ) {
+        if (retriedWithoutPipe) return
+        retriedWithoutPipe = true
+        val sr = ensureRecognizer() ?: return
+        if (enableParallelVoiceLockTap) {
+            parallelAudioTap.start(engineScope)
+        }
+        runCatching {
+            sr.cancel()
+            isRecognizerBusy = true
+            sr.startListening(buildRecognizerIntent(languagePref, preferOffline = preferOffline))
+        }.onFailure {
+            isRecognizerBusy = false
+            parallelAudioTap.stopAndWipeRaw()
+            _state.value = _state.value.copy(
+                isListening = false,
+                isMicHardwareActive = false,
+                phase = VoicePipelinePhase.IDLE,
+                rmsNormalized = 0f
+            )
+            if (isBackgroundOverlaySession) {
+                onBackgroundError(-1, "Background microphone start failed.")
             }
         }
     }
@@ -294,6 +385,22 @@ class NexusSpeechEngine(
 
         override fun onError(error: Int) {
             isRecognizerBusy = false
+            val elapsedMs = System.currentTimeMillis() - sessionStartMs
+            if (usingAudioSourcePipe &&
+                !retriedWithoutPipe &&
+                MediaSafeAudioPolicy.shouldFallbackFromPipeOnError(
+                    errorCode = error,
+                    hasPartialText = lastPartialText.isNotBlank(),
+                    elapsedMs = elapsedMs
+                )
+            ) {
+                audioSourcePipeSupported = false
+                usingAudioSourcePipe = false
+                mediaSafeSpeechPipe.stopAndWipeRaw()
+                retryStandardWithoutPipe(currentLanguagePref, currentVoiceLockTapEnabled, preferOfflineOnly)
+                return
+            }
+
             if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && !retriedBusy) {
                 retriedBusy = true
                 mainHandler.postDelayed({
@@ -308,6 +415,7 @@ class NexusSpeechEngine(
                             isRecognizerBusy = false
                             abandonVoiceFocus()
                             parallelAudioTap.stopAndWipeRaw()
+                            mediaSafeSpeechPipe.stopAndWipeRaw()
                             recordError(error, "Busy retry failed")
                         }
                     }
@@ -320,6 +428,8 @@ class NexusSpeechEngine(
                 lastPartialText.length < 2
             ) {
                 retriedOfflineOnNetworkError = true
+                usingAudioSourcePipe = false
+                mediaSafeSpeechPipe.stopAndWipeRaw()
                 runCatching {
                     recognizer?.cancel()
                     recognizer?.startListening(buildRecognizerIntent(currentLanguagePref, preferOffline = true))
@@ -341,6 +451,8 @@ class NexusSpeechEngine(
 
             abandonVoiceFocus()
             parallelAudioTap.stopAndWipeRaw()
+            mediaSafeSpeechPipe.stopAndWipeRaw()
+            usingAudioSourcePipe = false
 
             val shouldFallbackToSheet = error == SpeechRecognizer.ERROR_CLIENT ||
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
@@ -417,6 +529,8 @@ class NexusSpeechEngine(
                 )
             } else {
                 parallelAudioTap.stopAndWipeRaw()
+                mediaSafeSpeechPipe.stopAndWipeRaw()
+                usingAudioSourcePipe = false
                 _state.value = _state.value.copy(
                     isListening = false,
                     isMicHardwareActive = false,
@@ -453,6 +567,8 @@ class NexusSpeechEngine(
         hasDispatchedSessionResult = true
         lastPartialText = ""
         val tapEnabled = currentVoiceLockTapEnabled
+        val fromPipe = usingAudioSourcePipe
+        usingAudioSourcePipe = false
 
         _state.value = _state.value.copy(
             isListening = false,
@@ -465,7 +581,14 @@ class NexusSpeechEngine(
         )
 
         engineScope.launch {
-            val captureResult = if (tapEnabled) {
+            val captureResult = if (fromPipe) {
+                if (tapEnabled) {
+                    mediaSafeSpeechPipe.stopExtractAndWipe()
+                } else {
+                    mediaSafeSpeechPipe.stopAndWipeRaw()
+                    null
+                }
+            } else if (tapEnabled) {
                 parallelAudioTap.stopExtractAndWipe()
             } else {
                 parallelAudioTap.stopAndWipeRaw()
@@ -494,7 +617,8 @@ class NexusSpeechEngine(
 
     fun buildRecognizerIntent(
         languagePref: String = currentLanguagePref,
-        preferOffline: Boolean = false
+        preferOffline: Boolean = false,
+        audioSourceReadFd: ParcelFileDescriptor? = null
     ): Intent {
         val localeTag = resolveLocaleTag(languagePref)
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -505,6 +629,12 @@ class NexusSpeechEngine(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             if (preferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            if (audioSourceReadFd != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioSourceReadFd)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, VoicePrintEngine.SAMPLE_RATE)
             }
             // Ultra-responsive endpointing: catches 1-word commands cleanly and cuts trailing lag
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 400L)
@@ -535,9 +665,11 @@ class NexusSpeechEngine(
 
     fun stopListening() {
         isRecognizerBusy = false
+        usingAudioSourcePipe = false
         abandonVoiceFocus()
         mainHandler.removeCallbacksAndMessages(null)
         parallelAudioTap.stopAndWipeRaw()
+        mediaSafeSpeechPipe.stopAndWipeRaw()
         runCatching { recognizer?.cancel() }
         _state.value = _state.value.copy(
             isListening = false,
@@ -557,6 +689,7 @@ class NexusSpeechEngine(
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = AudioFocusRequest.Builder(focusGain)
+                    .setWillPauseWhenDucked(false)
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -605,9 +738,11 @@ class NexusSpeechEngine(
 
     fun destroy() {
         isRecognizerBusy = false
+        usingAudioSourcePipe = false
         abandonVoiceFocus()
         mainHandler.removeCallbacksAndMessages(null)
         parallelAudioTap.stopAndWipeRaw()
+        mediaSafeSpeechPipe.stopAndWipeRaw()
         destroyRecognizer()
         engineScope.cancel()
         _state.value = _state.value.copy(

@@ -51,7 +51,9 @@ class FloatingMicOverlay(
     private val onSummarizeScreen: () -> Unit = {},
     private val onReadNotifications: () -> Unit = {},
     private val onRunRoutineById: (String) -> Unit = {},
-    private val onSleepSession: () -> Unit = {}
+    private val onSleepSession: () -> Unit = {},
+    private val onDoubleTap: () -> Unit = {},
+    private val onTripleTap: () -> Unit = {}
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val prefs = context.getSharedPreferences("nexus_overlay_prefs", Context.MODE_PRIVATE)
@@ -68,6 +70,8 @@ class FloatingMicOverlay(
     private var quickMenuParams: WindowManager.LayoutParams? = null
     private var longPressRunnable: Runnable? = null
     private var longPressTriggered = false
+    private val multiTapDetector = MultiTapDetector(multiTapWindowMs = MULTI_TAP_WINDOW_MS, maxTaps = 3)
+    private var multiTapFlushRunnable: Runnable? = null
     private var snapAnimator: ValueAnimator? = null
     private var pulseAnimator: ValueAnimator? = null
 
@@ -318,6 +322,7 @@ class FloatingMicOverlay(
                     if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         isDragging = true
                         cancelPendingLongPress()
+                        cancelPendingMultiTap()
                         hideQuickMenu()
                     }
                     if (!isDragging) return@setOnTouchListener true
@@ -390,11 +395,12 @@ class FloatingMicOverlay(
                     } else {
                         view.alpha = restAlphaForState()
                         if (isTap) {
-                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             if (quickMenuView != null) {
+                                cancelPendingMultiTap()
+                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                                 hideQuickMenu()
                             } else {
-                                onMicTap()
+                                handleOverlayTap(now)
                             }
                         } else {
                             val hideTriggerZone = dp(24)
@@ -754,6 +760,47 @@ class FloatingMicOverlay(
         }
     }
 
+    private fun handleOverlayTap(nowMs: Long) {
+        val immediate = multiTapDetector.recordTap(nowMs)
+        if (immediate != null) {
+            cancelPendingMultiTap(resetDetector = false)
+            dispatchTapCount(immediate)
+            return
+        }
+        multiTapFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            multiTapFlushRunnable = null
+            multiTapDetector.flush()?.let { resolved ->
+                dispatchTapCount(resolved)
+            }
+        }
+        multiTapFlushRunnable = r
+        mainHandler.postDelayed(r, MULTI_TAP_WINDOW_MS)
+    }
+
+    private fun dispatchTapCount(tapCount: Int) {
+        when (tapCount) {
+            1 -> {
+                NexusHapticHelper.pulseSoft(context)
+                onMicTap()
+            }
+            2 -> {
+                NexusHapticHelper.pulseConfirm(context)
+                onDoubleTap()
+            }
+            else -> {
+                NexusHapticHelper.pulseSleep(context)
+                onTripleTap()
+            }
+        }
+    }
+
+    private fun cancelPendingMultiTap(resetDetector: Boolean = true) {
+        multiTapFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        multiTapFlushRunnable = null
+        if (resetDetector) multiTapDetector.reset()
+    }
+
     private fun cancelPendingLongPress() {
         longPressRunnable?.let { mainHandler.removeCallbacks(it) }
         longPressRunnable = null
@@ -925,6 +972,7 @@ class FloatingMicOverlay(
             return
         }
         cancelPendingLongPress()
+        cancelPendingMultiTap()
         hideQuickMenu()
         snapAnimator?.cancel()
         snapAnimator = null
@@ -943,5 +991,6 @@ class FloatingMicOverlay(
         private const val KEY_DOCKED_LEFT = "mic_docked_left"
         private const val KEY_Y_FRACTION = "mic_y_fraction"
         private const val LONG_PRESS_MENU_MS = 420L
+        private const val MULTI_TAP_WINDOW_MS = 260L
     }
 }

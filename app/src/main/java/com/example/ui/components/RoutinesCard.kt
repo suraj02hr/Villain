@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -36,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.routines.NexusRoutine
+import com.example.routines.RoutineTriggerMatcher
 import com.example.ui.theme.ChampagneGold
 
 @Composable
@@ -199,6 +203,21 @@ fun RoutinesCard(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            routine.triggerBadgeSummary()?.let { badge ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = ChampagneGold.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        text = badge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ChampagneGold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -276,8 +295,19 @@ private fun RoutineEditorDialog(
     var stepsText by remember(initial) {
         mutableStateOf(initial?.steps?.joinToString("\n").orEmpty())
     }
+    var scheduleEnabled by remember(initial) { mutableStateOf(initial?.scheduleEnabled ?: false) }
+    var scheduleTimeText by remember(initial) {
+        mutableStateOf(
+            RoutineTriggerMatcher.formatTimeText(initial?.scheduleHour, initial?.scheduleMinute)
+                .ifEmpty { "08:00" }
+        )
+    }
+    var btEnabled by remember(initial) { mutableStateOf(initial?.triggerOnBluetooth ?: false) }
+    var btDeviceFilter by remember(initial) { mutableStateOf(initial?.bluetoothDeviceFilter.orEmpty()) }
 
-    val canSave = name.isNotBlank() && stepsText.lines().any { it.isNotBlank() }
+    val parsedSchedule = RoutineTriggerMatcher.parseTimeText(scheduleTimeText)
+    val scheduleValid = !scheduleEnabled || parsedSchedule != null
+    val canSave = name.isNotBlank() && stepsText.lines().any { it.isNotBlank() } && scheduleValid
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -285,7 +315,10 @@ private fun RoutineEditorDialog(
             Text(if (initial == null) "New Voice Routine" else "Edit ${initial.name}")
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -312,11 +345,88 @@ private fun RoutineEditorDialog(
                     label = { Text("Steps (one command per line)") },
                     placeholder = { Text("Turn on Bluetooth\nTurn up volume\nOpen Spotify") },
                     minLines = 3,
-                    maxLines = 6,
+                    maxLines = 5,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("routine_steps_input")
                 )
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Daily Schedule",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Switch(
+                                checked = scheduleEnabled,
+                                onCheckedChange = { scheduleEnabled = it },
+                                modifier = Modifier.testTag("routine_schedule_switch")
+                            )
+                        }
+                        if (scheduleEnabled) {
+                            OutlinedTextField(
+                                value = scheduleTimeText,
+                                onValueChange = { scheduleTimeText = it },
+                                label = { Text("Time (24h HH:MM)") },
+                                placeholder = { Text("08:00") },
+                                isError = parsedSchedule == null,
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("routine_schedule_time_input")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Bluetooth,
+                                    contentDescription = "Bluetooth trigger",
+                                    tint = ChampagneGold,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "On Bluetooth Connect",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            Switch(
+                                checked = btEnabled,
+                                onCheckedChange = { btEnabled = it },
+                                modifier = Modifier.testTag("routine_bt_switch")
+                            )
+                        }
+                        if (btEnabled) {
+                            OutlinedTextField(
+                                value = btDeviceFilter,
+                                onValueChange = { btDeviceFilter = it },
+                                label = { Text("Device name filter (optional)") },
+                                placeholder = { Text("Leave blank for any device") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("routine_bt_filter_input")
+                            )
+                        }
+                    }
+                }
             }
         },
         dismissButton = {
@@ -338,13 +448,23 @@ private fun RoutineEditorDialog(
                     val steps = stepsText.lines()
                         .map { it.trim() }
                         .filter { it.isNotEmpty() }
+                    val (schedH, schedM) = if (scheduleEnabled) {
+                        parsedSchedule ?: (null to null)
+                    } else {
+                        null to null
+                    }
                     onSave(
                         NexusRoutine(
                             id = initial?.id ?: "custom_${System.currentTimeMillis()}",
                             name = name.trim(),
                             triggerPhrases = triggers,
                             steps = steps,
-                            isBuiltIn = false
+                            isBuiltIn = false,
+                            scheduleEnabled = scheduleEnabled && schedH != null && schedM != null,
+                            scheduleHour = schedH,
+                            scheduleMinute = schedM,
+                            triggerOnBluetooth = btEnabled,
+                            bluetoothDeviceFilter = btDeviceFilter.trim().takeIf { it.isNotEmpty() }
                         )
                     )
                 },

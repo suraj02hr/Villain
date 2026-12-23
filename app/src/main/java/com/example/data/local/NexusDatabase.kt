@@ -68,6 +68,9 @@ interface NexusVaultDao {
 
     @Query("DELETE FROM audit_logs")
     suspend fun clearAuditLogs()
+
+    @Query("DELETE FROM audit_logs WHERE createdAtMillis < :cutoffMillis")
+    suspend fun deleteAuditLogsOlderThan(cutoffMillis: Long)
 }
 
 @Database(

@@ -200,6 +200,7 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     val failedCommands: StateFlow<List<FailedCommandEntry>> = runtime.failedCommands
     val lastCrashSnapshot: StateFlow<com.example.LocalCrashSnapshot?> = runtime.lastCrashSnapshot
     val routines: StateFlow<List<NexusRoutine>> = runtime.routines
+    val historyRetentionHours: StateFlow<Int> = runtime.historyRetentionHours
 
     fun refreshSystemSnapshot() = runtime.refreshSystemSnapshot()
     fun runMicDiagnosticTest() = runtime.runMicDiagnosticTest()
@@ -216,6 +217,8 @@ class NexusViewModel(application: Application) : AndroidViewModel(application) {
     fun saveCustomRoutine(routine: NexusRoutine) = runtime.saveCustomRoutine(routine)
     fun deleteCustomRoutine(routineId: String) = runtime.deleteCustomRoutine(routineId)
     fun runRoutine(routine: NexusRoutine) = runtime.runRoutine(routine)
+    fun setHistoryRetentionHours(hours: Int) = runtime.setHistoryRetentionHours(hours)
+    fun clearCommandHistory() = runtime.clearCommandHistory()
     suspend fun exportEncryptedBackup(password: String): Result<String> = runtime.exportEncryptedBackup(password)
     suspend fun importEncryptedBackup(blob: String, password: String): Result<String> = runtime.importEncryptedBackup(blob, password)
     fun loadInstalledApps() = runtime.loadInstalledApps()

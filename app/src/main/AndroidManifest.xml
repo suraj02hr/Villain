@@ -153,6 +153,11 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/nexus_widget_info" />
         </receiver>
+
+        <!-- Daily smart routine alarm trigger receiver (strictly internal) -->
+        <receiver
+            android:name=".service.RoutineTriggerReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

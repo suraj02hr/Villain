@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -22,6 +23,7 @@ import com.example.R
 import com.example.agent.NexusAgentRuntime
 import com.example.gesture.DetectedGesture
 import com.example.gesture.HandGestureController
+import com.example.routines.RoutineTriggerMatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -59,6 +61,39 @@ class NexusAssistantService : Service() {
         }
     }
 
+    private var lastBluetoothTriggerMs = 0L
+    private val bluetoothTriggerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothDevice.ACTION_ACL_CONNECTED) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastBluetoothTriggerMs < 10_000L) return
+
+            val deviceName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(
+                    this@NexusAssistantService,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                null
+            } else {
+                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                }
+                runCatching { device?.name }.getOrNull()
+            }
+
+            val match = RoutineTriggerMatcher.findBluetoothMatch(agentRuntime.routines.value, deviceName)
+            if (match != null) {
+                lastBluetoothTriggerMs = now
+                NexusHapticHelper.pulseConfirm(this@NexusAssistantService)
+                agentRuntime.runRoutine(match)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -76,7 +111,21 @@ class NexusAssistantService : Service() {
                     agentRuntime.runRoutine(routine)
                 }
             },
-            onSleepSession = { agentRuntime.deactivateAgentSession() }
+            onSleepSession = { agentRuntime.deactivateAgentSession() },
+            onDoubleTap = {
+                val fav = agentRuntime.pinnedFavorites.value.firstOrNull()
+                if (!fav.isNullOrBlank()) {
+                    agentRuntime.processTextCommand(fav)
+                } else {
+                    val topRoutine = NexusAppWidgetProvider.prioritizeRoutines(agentRuntime.routines.value, limit = 1).firstOrNull()
+                    if (topRoutine != null) {
+                        agentRuntime.runRoutine(topRoutine)
+                    } else {
+                        agentRuntime.onFloatingMicTapped(fromOverlay = true)
+                    }
+                }
+            },
+            onTripleTap = { agentRuntime.deactivateAgentSession() }
         )
 
         serviceScope.launch {
@@ -106,6 +155,7 @@ class NexusAssistantService : Service() {
                 val prioritized = NexusAppWidgetProvider.prioritizeRoutines(allRoutines, limit = 3)
                 floatingMicOverlay?.updateTopRoutines(prioritized.map { it.name to it.id })
                 NexusAppWidgetProvider.refreshAllWidgets(this@NexusAssistantService)
+                RoutineTriggerScheduler.syncSchedules(this@NexusAssistantService, allRoutines)
             }
         }
 
@@ -113,11 +163,15 @@ class NexusAssistantService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
+        val btFilter = IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(screenReceiver, filter, RECEIVER_NOT_EXPORTED)
+            runCatching { registerReceiver(bluetoothTriggerReceiver, btFilter, RECEIVER_EXPORTED) }
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(screenReceiver, filter)
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            runCatching { registerReceiver(bluetoothTriggerReceiver, btFilter) }
         }
 
         serviceScope.launch {
@@ -243,6 +297,7 @@ class NexusAssistantService : Service() {
         floatingMicOverlay?.hide()
         floatingMicOverlay = null
         runCatching { unregisterReceiver(screenReceiver) }
+        runCatching { unregisterReceiver(bluetoothTriggerReceiver) }
         gestureController.release()
         serviceScope.cancel()
         super.onDestroy()

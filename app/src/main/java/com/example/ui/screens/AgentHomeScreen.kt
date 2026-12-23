@@ -109,12 +109,14 @@ import com.example.routines.NexusRoutine
 import com.example.security.VoiceLockSecurityLayer
 import com.example.ui.ActiveWhatsAppMediaUi
 import com.example.ui.DiagnosticCheckState
+import com.example.data.DecryptedAuditEntry
 import com.example.ui.FailedCommandEntry
 import com.example.ui.LastExecutionCard
 import com.example.ui.PendingConfirmationUi
 import com.example.ui.PermissionSnapshot
 import com.example.ui.SpeakerAuthStatus
 import com.example.ui.components.AgentRenameDialog
+import com.example.ui.components.CommandHistoryCard
 import com.example.ui.components.CrashRecoveryBanner
 import com.example.ui.components.FavoritesAndRetryCard
 import com.example.ui.components.RoutinesCard
@@ -197,6 +199,10 @@ fun AgentHomeScreen(
     onDeleteRoutine: (String) -> Unit = {},
     notificationListenerGranted: Boolean = false,
     onOpenNotificationListenerSettings: () -> Unit = {},
+    auditLogs: List<DecryptedAuditEntry> = emptyList(),
+    historyRetentionHours: Int = 168,
+    onSetHistoryRetentionHours: (Int) -> Unit = {},
+    onClearHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var commandDraft by remember { mutableStateOf("") }
@@ -689,6 +695,15 @@ fun AgentHomeScreen(
                     onDeleteRoutine = onDeleteRoutine
                 )
             }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            CommandHistoryCard(
+                entries = auditLogs,
+                retentionHours = historyRetentionHours,
+                onSetRetentionHours = onSetHistoryRetentionHours,
+                onClearHistory = onClearHistory,
+                onRunCommand = onRunCommand
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
 
